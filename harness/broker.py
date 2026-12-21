@@ -86,6 +86,8 @@ class Broker:
             jsonschema.validate(args, cap.input_schema)
         except jsonschema.ValidationError as exc:
             return finish("invalid", f"Invalid input: {exc.message}", True)
+        except Exception as exc:  # noqa: BLE001 - e.g. an MCP server's schema with a broken reference
+            return finish("invalid", f"Could not check the input: {type(exc).__name__}", True)
         # 3. policy + 4. approval
         decision, reason = self.policy.decide(profile.id, cap, args, self.ctx)
         if decision == "deny":

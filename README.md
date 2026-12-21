@@ -93,6 +93,7 @@ you ──► agent loop (harness/loop.py)
 |---|---|
 | `harness/capabilities.py` | `Capability` (stable ID, schema, effect, handler) and the frozen `Registry` |
 | `harness/tools.py` | Built-in tools `fs.list`, `fs.read`, `fs.write`, confined to the workspace |
+| `harness/mcp_tools.py` | Starts MCP servers and turns their tools into capabilities |
 | `harness/testing.py` | The `tests.run` tool: runs pytest in the workspace with one fixed command |
 | `harness/agents.py` | Loads `agent.yaml` + `system.md`, attaches skills, resolves the exact grants |
 | `harness/policy.py` | Default decision per effect class, plus the rules in `.mini/policy.yaml` |
@@ -236,6 +237,38 @@ It asks you every time, stops after 60 seconds, and does not pass your API keys 
 **It is not a sandbox.** Test code written by a model runs as you: it can read and change any file you
 can, and use the network. Read the files before you approve, or run the harness in a container.
 
+### MCP servers
+
+[MCP](https://modelcontextprotocol.io) lets an outside program offer tools. List it in `.mini/mcp.yaml`:
+
+```yaml
+servers:
+  notes:
+    command: [python, examples/notes_server.py, examples/notes.txt]
+    tools:
+      list_notes: read      # runs freely
+      add_note: write       # asks you
+```
+
+Try it with the bundled server, which needs no account:
+
+```powershell
+.\.venv\Scripts\python -m harness notes
+```
+
+Each tool becomes a capability named `mcp://notes/tools/add_note`. It goes through the same grant, input,
+policy, approval and audit steps as a built-in tool, and policy rules can name it (`tools: ["mcp://notes/*"]`).
+
+- **You decide how risky a tool is, not the server.** Its own safety hints are ignored.
+- **Tools you don't list don't exist** for agents, even if the server adds more later.
+- A server starts only when an agent in the run was granted one of its tools, and stops at the end.
+- It gets no API keys unless you name them under `env`.
+- **A server is a program running as you.** The workspace limit, blocked files and `inside`/`outside` rules
+  do not apply to what it does. Only add servers you trust.
+- Text from a tool can contain instructions meant to trick the model. Keep `write` and `external` honest so
+  you are asked before anything happens.
+- Server error output goes to `.mini/mcp.log`. Only servers started by a command (stdio) are supported, not URLs.
+
 ### Add a tool
 
 Register a `Capability` in `harness/tools.py`:
@@ -251,5 +284,4 @@ broker asks you before every call.
 ## Next steps
 
 1. Save and resume sessions (`.mini/sessions/`)
-2. MCP servers wrapped as `mcp://<server>/tools/<name>` capabilities
-3. Building BMAD stories one at a time
+2. Building BMAD stories one at a time

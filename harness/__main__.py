@@ -15,6 +15,7 @@ from .agents import AgentError, resolve_agent
 from .broker import Approver, Broker
 from .capabilities import Capability, Registry
 from .loop import run_turn
+from .mcp_tools import PREFIX, McpError, McpTools, load_servers
 from .policy import PolicyError, load_policy
 from .providers import MissingCredentials, OpenRouterError, make_client
 from .tools import register_builtin_tools
@@ -40,9 +41,14 @@ def terminal_approver(workspace: Path) -> Approver:
     def ask(cap: Capability, args: dict) -> bool:
         print(f"\n[approval needed] {cap.id} ({cap.effect})")
         rest = dict(args)
+        in_workspace = not cap.id.startswith(PREFIX)
+        if not in_workspace:
+            print("  runs in an outside program, not limited to the workspace")
         if not rest:  # nothing else would say what is about to happen, or where
-            print(f"  {cap.description}\n  folder: {_visible(str(workspace))}")
-        if "path" in rest:  # always whole and first; only the other arguments may be shortened
+            print(f"  {_visible(cap.description)[:MAX_PREVIEW_CHARS]}")
+            if in_workspace:
+                print(f"  folder: {_visible(str(workspace))}")
+        if in_workspace and "path" in rest:  # always whole and first; only the other arguments may be shortened
             raw = str(rest.pop("path"))
             try:
                 target = (workspace / raw).resolve()
@@ -117,6 +123,15 @@ def run_workflow(run: WorkflowRun, goal: str | None, resume: bool = False) -> in
     return 1
 
 
+def build_registry(mcp: McpTools) -> Registry:
+    registry = Registry()
+    register_builtin_tools(registry)
+    for cap in mcp.capabilities():
+        registry.register(cap)
+    registry.freeze()
+    return registry
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="harness", description="A small governed agent harness.")
     parser.add_argument("agent", nargs="?", help="agent id under .mini/agents/ (default: coder)")
@@ -136,21 +151,41 @@ def main() -> int:
     for stream in (sys.stdout, sys.stderr):  # piped output on Windows is cp1252; don't crash on other characters
         stream.reconfigure(errors="replace")
 
-    registry = Registry()
-    register_builtin_tools(registry)
-    registry.freeze()
-
     try:
+        servers = load_servers(CONFIG_HOME)
+    except McpError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    with McpTools(servers, cwd=CONFIG_HOME.parent, log_path=CONFIG_HOME / "mcp.log") as mcp:  # stops them at the end
+        return _run(opts, mcp)
+
+
+def _run(opts: argparse.Namespace, mcp: McpTools) -> int:
+    try:
+        registry = build_registry(mcp)
         policy = load_policy(CONFIG_HOME, registry)
         if opts.workflow:
             workflow = load_workflow(CONFIG_HOME, registry, opts.workflow)
-            providers = {p.provider for p in workflow.profiles.values()}
+            profiles = list(workflow.profiles.values())
         else:
             profile = resolve_agent(CONFIG_HOME, registry, opts.agent or "coder")
-            providers = {profile.provider}
-    except (AgentError, PolicyError, WorkflowError) as exc:
+            profiles = [profile]
+    except (AgentError, McpError, PolicyError, WorkflowError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+
+    load_dotenv(ENV_FILE)  # variables already set in the shell win
+    try:
+        clients = {provider: make_client(provider) for provider in {p.provider for p in profiles}}
+    except MissingCredentials as exc:
+        print(NO_CREDENTIALS[exc.provider], file=sys.stderr)
+        return 1
+    try:
+        mcp.connect(cap_id for p in profiles for cap_id in p.capabilities)
+        registry = build_registry(mcp)  # again, now with what the started servers say about their tools
+    except McpError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
     workspace = Path(opts.workspace).resolve()
     broker = Broker(
@@ -162,12 +197,6 @@ def main() -> int:
         policy=policy,
         on_blocked=show_blocked,
     )
-    load_dotenv(ENV_FILE)  # variables already set in the shell win
-    try:
-        clients = {provider: make_client(provider) for provider in providers}
-    except MissingCredentials as exc:
-        print(NO_CREDENTIALS[exc.provider], file=sys.stderr)
-        return 1
 
     if opts.workflow:
         print(f"workflow={workflow.id}  stages={' -> '.join(s['id'] for s in workflow.stages)}")

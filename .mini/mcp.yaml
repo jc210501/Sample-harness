@@ -1,0 +1,16 @@
+# MCP servers: outside programs that offer tools. Each tool still goes through the broker.
+#
+# command: how to start it, run from the project folder. "python" means the harness's own Python.
+# env:     NAMES of variables the server may see, set in .env or your shell. Never write values here.
+#          Nothing else secret is passed on. Example:  env: [GITHUB_TOKEN]
+# tools:   only the tools listed here exist for agents. YOU say what each one does, not the server:
+#          read -> runs freely   write / external -> asks you   destructive -> denied
+#
+# A tool's id is mcp://<server>/tools/<tool>. Agents still need it in their `allow` list.
+servers:
+  notes:
+    command: [python, examples/notes_server.py, examples/notes.txt]
+    tools:
+      list_notes: read
+      add_note: write
+      # The server also offers clear_notes. It is not listed, so no agent can see or call it.

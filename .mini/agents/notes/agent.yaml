@@ -1,0 +1,7 @@
+id: notes
+provider: openrouter
+model: prime-intellect/intellect-4
+capabilities:
+  allow: ["mcp://notes/tools/*"]   # only the tools listed in .mini/mcp.yaml; no file tools
+limits:
+  max_turns: 10

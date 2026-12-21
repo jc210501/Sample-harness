@@ -7,6 +7,8 @@ __pycache__/
 .mini/audit.jsonl
 .mini/sessions/
 .mini/runs/
+.mini/mcp.log
+examples/notes.txt
 
 # Never commit credentials
 .env
