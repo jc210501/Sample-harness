@@ -1,0 +1,5 @@
+anthropic>=1.5,<2
+groq>=1.7,<2
+python-dotenv>=1,<2
+jsonschema>=4.20,<5
+PyYAML>=6,<7

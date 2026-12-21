@@ -1,0 +1,19 @@
+[project]
+name = "sample-harness"
+version = "0.1.0"
+description = "A small, local, governed agent harness"
+requires-python = ">=3.11"
+dependencies = [
+  "anthropic>=1.5,<2",
+  "groq>=1.7,<2",
+  "python-dotenv>=1,<2",
+  "jsonschema>=4.20,<5",
+  "PyYAML>=6,<7",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

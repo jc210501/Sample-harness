@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Runtime output written by the harness
+.mini/audit.jsonl
+.mini/sessions/
+
+# Never commit credentials
+.env
