@@ -80,7 +80,7 @@ you ──► agent loop (harness/loop.py)
         Broker (harness/broker.py)
            1. grant check      - is this tool in the agent's profile?
            2. input check      - does the input match the JSON Schema?
-           3. policy           - effect class -> allow / approval / deny
+           3. policy           - defaults + .mini/policy.yaml -> allow / approval / deny
            4. approval         - write/external tools ask you "Allow? [y/N]", full path first
            5. run              - tool runs, errors returned as short text
            6. audit            - one line in .mini/audit.jsonl, secrets redacted
@@ -95,7 +95,8 @@ you ──► agent loop (harness/loop.py)
 | `harness/tools.py` | Built-in tools `fs.list`, `fs.read`, `fs.write`, confined to the workspace |
 | `harness/testing.py` | The `tests.run` tool: runs pytest in the workspace with one fixed command |
 | `harness/agents.py` | Loads `agent.yaml` + `system.md`, attaches skills, resolves the exact grants |
-| `harness/broker.py` | Policy, approval, audit, redaction - the single checkpoint |
+| `harness/policy.py` | Default decision per effect class, plus the rules in `.mini/policy.yaml` |
+| `harness/broker.py` | Approval, audit, redaction - the single checkpoint |
 | `harness/loop.py` | The agent loop (model -> tools -> model) with a turn limit |
 | `harness/providers.py` | Picks the model provider; translates the loop's messages to and from Groq and OpenRouter |
 | `harness/workflow.py` | Runs agents stage by stage and decides whether each stage passed |
@@ -112,6 +113,28 @@ you ──► agent loop (harness/loop.py)
 
 Answering anything but `y` ends the turn: nothing else runs and you get the
 prompt back, so the model can't keep asking.
+
+### Policy rules
+
+`.mini/policy.yaml` adds limits per agent, tool and folder:
+
+```yaml
+- agents: [pm, architect]
+  tools: [fs.write]
+  outside: [docs]           # applies to every path except docs/; use inside: for the opposite
+  decision: deny            # or ask
+  reason: this role writes documents, and only in docs/
+```
+
+- **A rule can only make things stricter.** The strictest match wins: deny, then ask, then allow.
+  There is no `allow`, so no rule can skip your approval or give an agent a tool it was not granted.
+- A denied call is never put to you for approval. The agent gets the reason, so it can correct itself,
+  and you see a line such as `[blocked] pm: fs.write notes.md - policy: ...`. Blocked files and tools the
+  agent was not granted are shown the same way.
+- A mistake in the file, such as an unknown agent or tool, stops the harness from starting.
+- Rules cover the harness's tools, not code that `tests.run` executes.
+
+The file ships with two rules: `pm` and `architect` write only in `docs/`, and nobody writes in `.git/`.
 
 ### Blocked files
 
@@ -228,6 +251,5 @@ broker asks you before every call.
 ## Next steps
 
 1. Save and resume sessions (`.mini/sessions/`)
-2. A policy rules file with per-agent allow/deny rules (deny wins)
-3. MCP servers wrapped as `mcp://<server>/tools/<name>` capabilities
-4. Building BMAD stories one at a time
+2. MCP servers wrapped as `mcp://<server>/tools/<name>` capabilities
+3. Building BMAD stories one at a time

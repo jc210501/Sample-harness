@@ -13,9 +13,10 @@ import jsonschema
 import yaml
 
 from .agents import Profile, resolve_agent
-from .broker import DECLINED, Broker
+from .broker import DECLINED, POLICY_DENIED, Broker
 from .capabilities import Registry
 from .loop import run_turn
+from .policy import ENGINE_ID
 from .runs import RunLog
 from .tools import safe_path
 
@@ -63,7 +64,7 @@ _TEST_STAGE = {  # no agent: the engine runs the tests itself, so no model can c
 }
 _STAGE_SCHEMAS = {"write": _WRITE_STAGE, "review": _REVIEW_STAGE, "test": _TEST_STAGE}
 # Test stages go through the broker like any agent, so they are approved and audited the same way.
-_ENGINE = Profile("workflow", "", "", "", frozenset({"tests.run"}), (), 1)
+_ENGINE = Profile(ENGINE_ID, "", "", "", frozenset({"tests.run"}), (), 1)
 _WORKFLOW_SCHEMA = {
     "type": "object",
     "properties": {"id": _TEXT, "stages": {"type": "array", "minItems": 1, "items": {"type": "object"}}},
@@ -355,6 +356,8 @@ class WorkflowRun:
         output, failed = self.broker.invoke(_ENGINE, "tests_run", {})
         if failed and output == DECLINED:
             raise StageFailed(f"{stage['id']}: you declined to run the tests")
+        if failed and output.startswith(POLICY_DENIED):  # the code is not at fault, so don't send it back
+            raise StageFailed(f"{stage['id']}: {output}")
         self.say(output)
         return not failed, output
 

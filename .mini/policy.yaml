@@ -1,0 +1,21 @@
+# Extra limits on what agents may do, on top of the defaults (read: allow, write: ask, ...).
+#
+# A rule can only make things STRICTER. If several rules match, the strictest wins:
+#   deny > ask > allow
+#
+# agents:   agent ids, or "*" for all.   tools: tool ids, wildcards allowed ("fs.*").
+# decision: deny or ask.                 reason: told to the agent when denied.
+# inside / outside (optional, one of them): files or folders, relative to the workspace.
+#   inside  -> the rule applies to those paths        outside -> to everything except those paths
+rules:
+  - agents: [pm, architect]
+    tools: [fs.write]
+    outside: [docs]
+    decision: deny
+    reason: this role writes documents, and only in docs/
+
+  - agents: ["*"]
+    tools: [fs.write]
+    inside: [.git]
+    decision: deny
+    reason: files in .git can make git run commands

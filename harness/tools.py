@@ -18,12 +18,15 @@ def safe_path(ctx: ToolContext, relative: str) -> Path:
     # Check the name as asked for AND where it really points, so a link can't hide either one.
     if _names_env_file(Path(relative)) or _names_env_file(target.relative_to(ctx.root)):
         raise PermissionError(".env files are blocked")
-    parts = _plain_parts(target)
-    for folder in ctx.protected:
-        blocked = _plain_parts(folder)
-        if parts[: len(blocked)] == blocked:
-            raise PermissionError("the harness's own files are blocked")
+    if any(path_is_inside(target, folder) for folder in ctx.protected):
+        raise PermissionError("the harness's own files are blocked")
     return target
+
+
+def path_is_inside(path: Path, folder: Path) -> bool:
+    """True if `path` is `folder` or anything below it. Both must be absolute."""
+    parent = _plain_parts(folder)
+    return _plain_parts(path)[: len(parent)] == parent
 
 
 def _plain_parts(path: Path) -> tuple[str, ...]:

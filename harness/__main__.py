@@ -15,6 +15,7 @@ from .agents import AgentError, resolve_agent
 from .broker import Approver, Broker
 from .capabilities import Capability, Registry
 from .loop import run_turn
+from .policy import PolicyError, load_policy
 from .providers import MissingCredentials, OpenRouterError, make_client
 from .tools import register_builtin_tools
 from .workflow import StageFailed, WorkflowError, WorkflowRun, load_workflow
@@ -58,6 +59,11 @@ def terminal_approver(workspace: Path) -> Approver:
         return input("Allow? [y/N] ").strip().lower() == "y"
 
     return ask
+
+
+def show_blocked(agent: str, tool: str, args: dict, why: str) -> None:
+    path = f" {args['path']}" if isinstance(args, dict) and "path" in args else ""
+    print(_visible(f"[blocked] {agent}: {tool}{path} - {why}"))
 
 
 def approve_output(name: str, content: str) -> bool:
@@ -135,13 +141,14 @@ def main() -> int:
     registry.freeze()
 
     try:
+        policy = load_policy(CONFIG_HOME, registry)
         if opts.workflow:
             workflow = load_workflow(CONFIG_HOME, registry, opts.workflow)
             providers = {p.provider for p in workflow.profiles.values()}
         else:
             profile = resolve_agent(CONFIG_HOME, registry, opts.agent or "coder")
             providers = {profile.provider}
-    except (AgentError, WorkflowError) as exc:
+    except (AgentError, PolicyError, WorkflowError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
@@ -152,6 +159,8 @@ def main() -> int:
         CONFIG_HOME / "audit.jsonl",
         approver=terminal_approver(workspace),
         protected=(PACKAGE_DIR, CONFIG_HOME),  # the agent must not read or change its own controls
+        policy=policy,
+        on_blocked=show_blocked,
     )
     load_dotenv(ENV_FILE)  # variables already set in the shell win
     try:
