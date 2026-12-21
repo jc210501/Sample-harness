@@ -93,6 +93,7 @@ you ──► agent loop (harness/loop.py)
 |---|---|
 | `harness/capabilities.py` | `Capability` (stable ID, schema, effect, handler) and the frozen `Registry` |
 | `harness/tools.py` | Built-in tools `fs.list`, `fs.read`, `fs.write`, confined to the workspace |
+| `harness/delegation.py` | Sub-agents: narrows a helper's permissions and runs it |
 | `harness/mcp_tools.py` | Starts MCP servers and turns their tools into capabilities |
 | `harness/testing.py` | The `tests.run` tool: runs pytest in the workspace with one fixed command |
 | `harness/agents.py` | Loads `agent.yaml` + `system.md`, attaches skills, resolves the exact grants |
@@ -268,6 +269,33 @@ policy, approval and audit steps as a built-in tool, and policy rules can name i
 - Text from a tool can contain instructions meant to trick the model. Keep `write` and `external` honest so
   you are asked before anything happens.
 - Server error output goes to `.mini/mcp.log`. Only servers started by a command (stdio) are supported, not URLs.
+
+### Sub-agents
+
+An agent can hand a task to a helper and get its answer back. In `agent.yaml`:
+
+```yaml
+capabilities:
+  allow: ["fs.*", "tests.run", "agent.delegate"]
+delegates: [coder, reviewer]    # the only agents it may use
+```
+
+Try the bundled `lead`, which has `coder` write and `reviewer` check:
+
+```powershell
+.\.venv\Scripts\python -m harness lead --workspace ..\calc-demo
+```
+
+- **A helper gets only the tools that both it and its parent have.** Asking a stronger agent gains nothing.
+- **The parent's policy rules still apply.** If `pm` may write only in `docs/`, so may any helper working for it.
+- A helper sees only the task text, not the parent's conversation, and the parent sees only its answer.
+- A helper cannot have helpers of its own.
+- You approve a helper's risky actions as usual; the prompt says who is asking, such as
+  `coder (for lead)`. Saying no ends the parent's turn too.
+- Each action is logged under the helper's id, with `on_behalf_of` naming who asked.
+- Helpers make their own model calls, up to their own turn limit per task, so this uses more quota.
+
+The helper's `description` in its `agent.yaml` tells the parent what it is for.
 
 ### Add a tool
 

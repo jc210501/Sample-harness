@@ -60,7 +60,7 @@ def test_declining_ends_the_turn_and_skips_remaining_calls(home, registry, make_
     ])
     broker = make_broker()
     asked = []
-    broker.approver = lambda cap, args: asked.append(args["path"])  # returns None: declined
+    broker.approver = lambda agent, cap, args: asked.append(args["path"])  # returns None: declined
     profile = resolve_agent(home, registry, "coder")
     messages = [{"role": "user", "content": "write files"}]
 

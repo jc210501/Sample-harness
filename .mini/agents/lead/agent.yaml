@@ -1,0 +1,9 @@
+id: lead
+provider: openrouter
+model: prime-intellect/intellect-4
+capabilities:
+  # A helper never gets a tool its parent lacks, so lead needs the tools it wants coder to have.
+  allow: ["fs.*", "tests.run", "agent.delegate"]
+delegates: [coder, reviewer]     # the only agents it may hand work to
+limits:
+  max_turns: 15

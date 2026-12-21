@@ -24,7 +24,7 @@ def call(home, registry, make_broker):
             write(home / "policy.yaml", "rules:\n" + rules)
         broker, asked = make_broker(), []
         broker.policy = load_policy(config, registry)
-        broker.approver = lambda cap, a: asked.append(cap.id) or True
+        broker.approver = lambda agent, cap, a: asked.append(cap.id) or True
         text, is_error = broker.invoke(resolve_agent(config, registry, agent), tool, args)
         return text, is_error, bool(asked)
 

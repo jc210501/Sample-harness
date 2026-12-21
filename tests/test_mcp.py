@@ -44,7 +44,7 @@ def call(shared, home, workspace):
 
     def _call(tool, approve=True, **args):
         asked = []
-        broker = Broker(registry, workspace, home / "audit.jsonl", lambda cap, a: asked.append(cap.id) or approve)
+        broker = Broker(registry, workspace, home / "audit.jsonl", lambda agent, cap, a: asked.append(cap.id) or approve)
         text_, is_error = broker.invoke(resolve_agent(home, registry, "m"), f"mcp___test_tools_{tool}", args)
         return text_, is_error, bool(asked)
 

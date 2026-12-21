@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable
 
 import jsonschema
 
 from .agents import Profile
-from .capabilities import Capability, Registry, ToolContext
+from .capabilities import Capability, ModelCallFailed, Registry, ToolContext, UserDeclined
 from .policy import Policy
 
 DECLINED = "The user declined this action. Do not retry it unless the user asks you to."
@@ -18,8 +19,8 @@ POLICY_DENIED = "Denied by policy"
 
 _SECRET_MARKERS = ("token", "secret", "password", "authorization", "cookie", "credential", "api_key")
 
-Approver = Callable[[Capability, dict], bool]
-BlockedNotice = Callable[[str, str, dict, str], None]  # (agent id, tool, args, why)
+Approver = Callable[[str, Capability, dict], bool]  # (agent label, tool, args)
+BlockedNotice = Callable[[str, str, dict, str], None]  # (agent label, tool, args, why)
 
 
 def redact(value):
@@ -33,7 +34,7 @@ def redact(value):
     return value
 
 
-def deny_all(cap: Capability, args: dict) -> bool:
+def deny_all(agent: str, cap: Capability, args: dict) -> bool:
     return False
 
 
@@ -61,7 +62,7 @@ class Broker:
             f.write(json.dumps(redact({"ts": time.time(), **event}), default=str) + "\n")
 
     def invoke(self, profile: Profile, tool_name: str, args: dict) -> tuple[str, bool]:
-        """Return (result_text, is_error). Never raises for tool problems."""
+        """Return (result_text, is_error). Never raises for tool problems, only if a sub-agent's model fails."""
         cap = self.registry.by_tool_name(tool_name)
 
         def finish(decision: str, text: str, is_error: bool) -> tuple[str, bool]:
@@ -71,11 +72,12 @@ class Broker:
                 decision=decision,
                 args=args,
                 is_error=is_error,
+                **({"on_behalf_of": profile.on_behalf_of} if profile.on_behalf_of else {}),
             )
             return text, is_error
 
         def blocked(decision: str, text: str, why: str) -> tuple[str, bool]:
-            self.on_blocked(profile.id, cap.id if cap else tool_name, args, why)
+            self.on_blocked(profile.label, cap.id if cap else tool_name, args, why)
             return finish(decision, text, True)
 
         # 1. grant check
@@ -89,14 +91,19 @@ class Broker:
         except Exception as exc:  # noqa: BLE001 - e.g. an MCP server's schema with a broken reference
             return finish("invalid", f"Could not check the input: {type(exc).__name__}", True)
         # 3. policy + 4. approval
-        decision, reason = self.policy.decide(profile.id, cap, args, self.ctx)
+        decision, reason = self.policy.decide((profile.id, *profile.on_behalf_of), cap, args, self.ctx)
         if decision == "deny":
             return blocked("deny", f"{POLICY_DENIED}: {reason}.", f"policy: {reason}")
-        if decision == "approval" and not self.approver(cap, args):
+        if decision == "approval" and not self.approver(profile.label, cap, args):
             return finish("denied-by-user", DECLINED, True)
         # 5. run (short, sanitized error text - no stack traces to the model)
         try:
-            return finish("allow", cap.run(args, self.ctx), False)
+            return finish("allow", cap.run(args, replace(self.ctx, agent=profile)), False)
+        except UserDeclined:
+            return finish("denied-by-user", DECLINED, True)
+        except ModelCallFailed as exc:  # not the tool's fault: end the turn, as for the agent's own model
+            finish("error", "model call failed", True)
+            raise exc.__cause__
         except PermissionError as exc:  # outside the workspace, .env, or the harness's own files
             return blocked("error", f"{type(exc).__name__}: {exc}", str(exc))
         except Exception as exc:  # noqa: BLE001 - every tool failure becomes a tool_result error

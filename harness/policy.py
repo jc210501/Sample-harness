@@ -60,18 +60,22 @@ class PolicyError(RuntimeError):
 class Policy:
     rules: tuple[dict, ...] = ()
 
-    def decide(self, agent_id: str, cap: Capability, args: dict, ctx: ToolContext) -> tuple[str, str]:
-        """Return (allow | approval | deny, why). The strictest of the default and every matching rule wins."""
+    def decide(self, agent_ids: tuple[str, ...], cap: Capability, args: dict, ctx: ToolContext) -> tuple[str, str]:
+        """Return (allow | approval | deny, why). The strictest of the default and every matching rule wins.
+
+        A sub-agent is checked under its own id and the id of the agent that asked, so handing work
+        to a helper never gets around a rule.
+        """
         decision, reason = SAFE_DEFAULT[cap.effect], f"{cap.effect} tools: {SAFE_DEFAULT[cap.effect]} by default"
         for rule in self.rules:
             wanted = _DECISIONS[rule["decision"]]
-            if _STRICTNESS.index(wanted) > _STRICTNESS.index(decision) and _matches(rule, agent_id, cap, args, ctx):
+            if _STRICTNESS.index(wanted) > _STRICTNESS.index(decision) and _matches(rule, agent_ids, cap, args, ctx):
                 decision, reason = wanted, rule["reason"]
         return decision, reason
 
 
-def _matches(rule: dict, agent_id: str, cap: Capability, args: dict, ctx: ToolContext) -> bool:
-    if not any(fnmatch.fnmatchcase(agent_id, a) for a in rule["agents"]):
+def _matches(rule: dict, agent_ids: tuple[str, ...], cap: Capability, args: dict, ctx: ToolContext) -> bool:
+    if not any(fnmatch.fnmatchcase(agent_id, a) for agent_id in agent_ids for a in rule["agents"]):
         return False
     if not any(fnmatch.fnmatchcase(cap.id, t) for t in rule["tools"]):
         return False

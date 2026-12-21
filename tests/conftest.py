@@ -45,7 +45,7 @@ def workspace(tmp_path: Path) -> Path:
 @pytest.fixture
 def make_broker(registry: Registry, workspace: Path, home: Path):
     def _make(approve: bool = False) -> Broker:
-        return Broker(registry, workspace, home / "audit.jsonl", approver=lambda cap, args: approve)
+        return Broker(registry, workspace, home / "audit.jsonl", approver=lambda agent, cap, args: approve)
 
     return _make
 

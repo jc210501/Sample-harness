@@ -1,4 +1,5 @@
 id: reviewer
+description: reads code and reports problems; cannot change files
 provider: openrouter
 model: prime-intellect/intellect-4
 capabilities:

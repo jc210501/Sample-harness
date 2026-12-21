@@ -14,6 +14,7 @@ from dotenv import load_dotenv
 from .agents import AgentError, resolve_agent
 from .broker import Approver, Broker
 from .capabilities import Capability, Registry
+from .delegation import Delegator
 from .loop import run_turn
 from .mcp_tools import PREFIX, McpError, McpTools, load_servers
 from .policy import PolicyError, load_policy
@@ -38,8 +39,8 @@ def _visible(text: str) -> str:
 
 
 def terminal_approver(workspace: Path) -> Approver:
-    def ask(cap: Capability, args: dict) -> bool:
-        print(f"\n[approval needed] {cap.id} ({cap.effect})")
+    def ask(agent: str, cap: Capability, args: dict) -> bool:
+        print(f"\n[approval needed] {agent}: {cap.id} ({cap.effect})")
         rest = dict(args)
         in_workspace = not cap.id.startswith(PREFIX)
         if not in_workspace:
@@ -123,10 +124,10 @@ def run_workflow(run: WorkflowRun, goal: str | None, resume: bool = False) -> in
     return 1
 
 
-def build_registry(mcp: McpTools) -> Registry:
+def build_registry(mcp: McpTools, *extra: Capability) -> Registry:
     registry = Registry()
     register_builtin_tools(registry)
-    for cap in mcp.capabilities():
+    for cap in (*mcp.capabilities(), *extra):
         registry.register(cap)
     registry.freeze()
     return registry
@@ -161,8 +162,9 @@ def main() -> int:
 
 
 def _run(opts: argparse.Namespace, mcp: McpTools) -> int:
+    delegator = Delegator()
     try:
-        registry = build_registry(mcp)
+        registry = build_registry(mcp, delegator.capability())
         policy = load_policy(CONFIG_HOME, registry)
         if opts.workflow:
             workflow = load_workflow(CONFIG_HOME, registry, opts.workflow)
@@ -170,19 +172,20 @@ def _run(opts: argparse.Namespace, mcp: McpTools) -> int:
         else:
             profile = resolve_agent(CONFIG_HOME, registry, opts.agent or "coder")
             profiles = [profile]
+        helpers = delegator.load(CONFIG_HOME, registry, profiles)
     except (AgentError, McpError, PolicyError, WorkflowError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
     load_dotenv(ENV_FILE)  # variables already set in the shell win
     try:
-        clients = {provider: make_client(provider) for provider in {p.provider for p in profiles}}
+        clients = {provider: make_client(provider) for provider in {p.provider for p in [*profiles, *helpers]}}
     except MissingCredentials as exc:
         print(NO_CREDENTIALS[exc.provider], file=sys.stderr)
         return 1
     try:
-        mcp.connect(cap_id for p in profiles for cap_id in p.capabilities)
-        registry = build_registry(mcp)  # again, now with what the started servers say about their tools
+        mcp.connect(cap_id for p in profiles for cap_id in p.capabilities)  # helpers never have more
+        registry = build_registry(mcp, delegator.capability())  # again, now with what the started servers say about their tools
     except McpError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -197,6 +200,7 @@ def _run(opts: argparse.Namespace, mcp: McpTools) -> int:
         policy=policy,
         on_blocked=show_blocked,
     )
+    delegator.ready(broker, clients.__getitem__, use_fallbacks=not opts.no_fallbacks)
 
     if opts.workflow:
         print(f"workflow={workflow.id}  stages={' -> '.join(s['id'] for s in workflow.stages)}")

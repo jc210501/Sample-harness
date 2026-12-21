@@ -17,7 +17,7 @@ def invoke(home, registry, workspace):
     write(workspace / "app/.env.local", "KEY=fake")
     write(workspace / "harness/broker.py", "original")
     broker = Broker(
-        registry, workspace, home / "audit.jsonl", approver=lambda c, a: True, protected=(workspace / "harness",)
+        registry, workspace, home / "audit.jsonl", approver=lambda agent, c, a: True, protected=(workspace / "harness",)
     )
     profile = resolve_agent(home, registry, "coder")
     return lambda tool, **args: broker.invoke(profile, tool, args)

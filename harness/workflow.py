@@ -170,24 +170,6 @@ def _fill(template: str, values: dict[str, str]) -> str:
     return re.sub(r"\{(\w+)\}", lambda m: values.get(m[1], NOTHING_YET), template)
 
 
-def _files_written(messages: list, broker: Broker) -> list[str]:
-    """Which files were really written: taken from tool results, not from what the model says it did."""
-    paths, written = {}, []
-    for message in messages:
-        if isinstance(message["content"], str):
-            continue
-        for block in message["content"]:
-            if message["role"] == "assistant":
-                if block.type == "tool_use" and block.name == "fs_write":
-                    paths[block.id] = block.input
-            elif block["tool_use_id"] in paths and not block["is_error"]:
-                target = safe_path(broker.ctx, paths[block["tool_use_id"]]["path"])
-                name = target.relative_to(broker.ctx.root).as_posix()
-                if name not in written:
-                    written.append(name)
-    return written
-
-
 def _parse_review(answer: str) -> dict:
     """Raise ValueError if the reply is not a valid review."""
     try:
@@ -330,10 +312,12 @@ class WorkflowRun:
         """Return the stage's output, or raise StageFailed if a gate is not met."""
         # A fresh conversation each time: stages share only the outputs named in their prompts.
         messages = [{"role": "user", "content": _fill(stage["prompt"], self.outputs)}]
+        before = len(self.broker.ctx.written)
         try:
             self.say(self._ask(stage, messages))
         finally:  # also when the API fails or you press Ctrl+C part-way
-            written = _files_written(messages, self.broker)
+            # What the write tool really did, sub-agents included; not what a model says it did.
+            written = list(dict.fromkeys(self.broker.ctx.written[before:]))
             if written:
                 self._record(type="files_written", stage=stage["id"], files=written)
         if not written:

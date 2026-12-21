@@ -9,7 +9,7 @@ from harness.__main__ import terminal_approver
 def ask(registry, workspace, monkeypatch, capsys):
     def _ask(args, answer="n"):
         monkeypatch.setattr("builtins.input", lambda prompt="": answer)
-        allowed = terminal_approver(workspace)(registry.get("fs.write"), args)
+        allowed = terminal_approver(workspace)("coder", registry.get("fs.write"), args)
         return allowed, capsys.readouterr().out.splitlines()
 
     return _ask
@@ -20,6 +20,11 @@ def test_full_path_comes_first_even_after_long_content(ask, workspace):
     _, lines = ask({"content": "A" * 5000, "path": path})
     assert lines[2] == f"  path: {(workspace / path).resolve()} (new)"
     assert lines[3].startswith("  args: ") and "more characters not shown" in lines[3]
+
+
+def test_says_which_agent_is_asking(ask):
+    _, lines = ask({"path": "a", "content": "x"})
+    assert lines[1] == "[approval needed] coder: fs.write (write)"
 
 
 def test_shows_real_target_and_that_it_exists(ask, workspace):

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -16,6 +16,16 @@ class ToolContext:
 
     root: Path  # the workspace; file tools must stay inside it
     protected: tuple[Path, ...] = ()  # folders no file tool may touch, even inside the workspace
+    agent: object = None  # the Profile of the agent making this call
+    written: list[str] = field(default_factory=list)  # files really written so far, by any agent
+
+
+class UserDeclined(Exception):
+    """Raised by a tool when the user said no to something inside it."""
+
+
+class ModelCallFailed(Exception):
+    """Raised by a tool when a sub-agent's model could not be called. Its cause is the real error."""
 
 
 @dataclass(frozen=True)

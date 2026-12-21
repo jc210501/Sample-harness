@@ -76,6 +76,7 @@ def _fs_write(args: dict, ctx: ToolContext) -> str:
     target = safe_path(ctx, args["path"])
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(args["content"], encoding="utf-8")
+    ctx.written.append(target.relative_to(ctx.root).as_posix())
     return f"wrote {len(args['content'])} chars to {args['path']}"
 
 

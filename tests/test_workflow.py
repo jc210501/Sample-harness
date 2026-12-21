@@ -139,7 +139,7 @@ def test_stops_when_tests_keep_failing(start):
 
 def test_declining_the_test_run_stops(start):
     client = start(*wrote("plan.md"), *wrote("calc.py"))
-    client.broker.approver = lambda cap, args: cap.id != "tests.run"
+    client.broker.approver = lambda agent, cap, args: cap.id != "tests.run"
     with pytest.raises(StageFailed, match="you declined to run the tests"):
         client.run()
 
@@ -183,7 +183,7 @@ def test_declining_a_write_stops_even_if_an_earlier_write_worked(start, workspac
         response("tool_use", tool_use("b", "fs_write", {"path": "b.py", "content": "x"})),
     )
     answers = iter([True, True, False])
-    client.broker.approver = lambda cap, args: next(answers)
+    client.broker.approver = lambda agent, cap, args: next(answers)
     with pytest.raises(StageFailed, match="you declined"):
         client.run()
 

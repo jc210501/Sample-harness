@@ -1,4 +1,5 @@
 id: coder
+description: writes and fixes code and its tests
 provider: openrouter
 model: prime-intellect/intellect-4
 capabilities:
