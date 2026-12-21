@@ -262,7 +262,7 @@ class WorkflowRun:
 
     def load_saved(self) -> None:
         """Rebuild the progress of the latest run here from its log. Raises WorkflowError if it can't continue."""
-        log = RunLog.latest(self.runs_dir, self.workflow.id, str(self.broker.ctx.root))
+        log = RunLog.latest(self.runs_dir, workflow=self.workflow.id, workspace=str(self.broker.ctx.root))
         if log is None:
             raise WorkflowError(f"no saved run of {self.workflow.id!r} in this workspace")
         events = log.events()

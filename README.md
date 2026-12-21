@@ -60,6 +60,23 @@ mkdir ..\calc-demo
 Options: `--workspace PATH` sets the only folder the agent may touch (default:
 current folder). `--no-fallbacks` turns off server-side refusal fallbacks (Anthropic only).
 
+### Continue a chat
+
+Chats are saved as you go. To pick up the latest one with the same agent in the same workspace:
+
+```powershell
+.\.venv\Scripts\python -m harness coder --workspace ..\some-project --resume
+```
+
+- Without `--resume` you start a new chat; the old one stays saved.
+- A turn is saved when it completes. If one fails or you press Ctrl+C, that turn is not in the saved chat,
+  but files it already wrote stay.
+- Only the conversation is saved. Permissions, policy and the model come from the current config files, so
+  you can change those between sittings.
+- The files are in `.mini/sessions/` (gitignored), in plain text, **including the contents of files the agent read**.
+  Delete a file to forget that chat.
+- The whole conversation is sent to the model every time, so start a new chat when the topic changes.
+
 ## Test
 
 ```powershell
@@ -102,7 +119,8 @@ you ──► agent loop (harness/loop.py)
 | `harness/loop.py` | The agent loop (model -> tools -> model) with a turn limit |
 | `harness/providers.py` | Picks the model provider; translates the loop's messages to and from Groq and OpenRouter |
 | `harness/workflow.py` | Runs agents stage by stage and decides whether each stage passed |
-| `harness/runs.py` | Saves each workflow step to an append-only log, so a stopped run can resume |
+| `harness/runs.py` | The append-only log behind saved workflow runs and chats |
+| `harness/sessions.py` | Saves each chat turn and rebuilds the conversation on `--resume` |
 | `harness/__main__.py` | The CLI |
 
 ### Effect classes
@@ -326,7 +344,3 @@ registry.register(Capability(
 
 Then grant it to an agent in its `agent.yaml`. Because it is `external`, the
 broker asks you before every call.
-
-## Next steps
-
-1. Save and resume sessions (`.mini/sessions/`)

@@ -15,6 +15,13 @@ def write(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
+@pytest.fixture(autouse=True)
+def sessions_dir(tmp_path: Path, monkeypatch) -> Path:
+    """Keep chats made by tests out of the real .mini/sessions."""
+    monkeypatch.setattr("harness.__main__.SESSIONS_DIR", tmp_path / "sessions")
+    return tmp_path / "sessions"
+
+
 @pytest.fixture
 def registry() -> Registry:
     reg = Registry()

@@ -1,4 +1,4 @@
-"""Saved workflow runs: one append-only file of events per run. Resuming means replaying them."""
+"""Saved workflow runs and chats: one append-only file of events each. Resuming means replaying them."""
 
 from __future__ import annotations
 
@@ -23,12 +23,12 @@ class RunLog:
         return cls(path)
 
     @classmethod
-    def latest(cls, folder: Path, workflow: str, workspace: str) -> RunLog | None:
-        """The newest run of this workflow in this workspace, finished or not."""
+    def latest(cls, folder: Path, **wanted: str) -> RunLog | None:
+        """The newest log whose first event has these values, finished or not."""
         for path in sorted(folder.glob("*.jsonl"), reverse=True):
             log = cls(path)
             first = next(iter(log.events()), {})
-            if (first.get("workflow"), first.get("workspace")) == (workflow, workspace):
+            if all(first.get(key) == value for key, value in wanted.items()):
                 return log
         return None
 

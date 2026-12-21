@@ -19,10 +19,12 @@ from .loop import run_turn
 from .mcp_tools import PREFIX, McpError, McpTools, load_servers
 from .policy import PolicyError, load_policy
 from .providers import MissingCredentials, OpenRouterError, make_client
+from .sessions import ChatSession, SessionError
 from .tools import register_builtin_tools
 from .workflow import StageFailed, WorkflowError, WorkflowRun, load_workflow
 
 CONFIG_HOME = Path(__file__).resolve().parent.parent / ".mini"  # agents/ and skills/ live here
+SESSIONS_DIR = CONFIG_HOME / "sessions"
 PACKAGE_DIR = Path(__file__).resolve().parent
 MAX_PREVIEW_CHARS = 400
 ENV_FILE = CONFIG_HOME.parent / ".env"
@@ -138,7 +140,7 @@ def main() -> int:
     parser.add_argument("agent", nargs="?", help="agent id under .mini/agents/ (default: coder)")
     parser.add_argument("--workflow", metavar="ID", help="run .mini/workflows/<ID>.yaml instead of chatting with one agent")
     parser.add_argument("--goal", help="what the workflow should achieve (asked for if left out)")
-    parser.add_argument("--resume", action="store_true", help="continue the latest unfinished run of --workflow in this workspace")
+    parser.add_argument("--resume", action="store_true", help="continue the latest chat with this agent, or run of --workflow, in this workspace")
     parser.add_argument("--workspace", default=".", help="folder the agent may work in (default: current folder)")
     parser.add_argument("--no-fallbacks", action="store_true", help="disable server-side refusal fallbacks (Anthropic only)")
     opts = parser.parse_args()
@@ -146,8 +148,8 @@ def main() -> int:
         parser.error("give an agent or --workflow, not both")
     if opts.goal and not opts.workflow:
         parser.error("--goal needs --workflow")
-    if opts.resume and (opts.goal or not opts.workflow):
-        parser.error("--resume needs --workflow, and keeps the goal of the saved run")
+    if opts.resume and opts.goal:
+        parser.error("--resume keeps the goal of the saved run, so leave out --goal")
 
     for stream in (sys.stdout, sys.stderr):  # piped output on Windows is cp1252; don't crash on other characters
         stream.reconfigure(errors="replace")
@@ -221,9 +223,20 @@ def _run(opts: argparse.Namespace, mcp: McpTools) -> int:
                 return 2
         return run_workflow(run, opts.goal, opts.resume)
 
+    session = ChatSession(SESSIONS_DIR, profile, workspace)
+    if opts.resume:
+        try:
+            session.load_latest()
+        except SessionError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     print(f"agent={profile.id}  provider={profile.provider}  model={profile.model}  tools={sorted(profile.capabilities)}")
     print(f"workspace={workspace}  (type 'exit' to quit)")
-    history: list = []
+    if session.turns:
+        said, answer = session.turns[-1]
+        print(f"resumed a chat of {len(session.turns)} turn(s); the last one was:")
+        print(f"\nyou> {said}\n\nagent> {answer}")
+    history = session.messages
     while True:
         try:
             line = input("\nyou> ").strip()
@@ -237,13 +250,16 @@ def _run(opts: argparse.Namespace, mcp: McpTools) -> int:
         turn_start = len(history)
         history.append({"role": "user", "content": line})
         try:
-            print("\nagent>", run_turn(clients[profile.provider], broker, profile, history, use_fallbacks=not opts.no_fallbacks))
+            answer = run_turn(clients[profile.provider], broker, profile, history, use_fallbacks=not opts.no_fallbacks)
         except Exception as exc:  # noqa: BLE001 - _api_failure re-raises what it does not recognise
             message, bad_credentials = _api_failure(exc)
             print(message, file=sys.stderr)
             if bad_credentials:
                 return 1
             del history[turn_start:]  # drop the failed turn so history stays valid
+            continue
+        session.save_turn(turn_start, answer)  # before printing: what you have seen is always saved
+        print("\nagent>", answer)
 
 
 if __name__ == "__main__":
