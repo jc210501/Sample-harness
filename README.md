@@ -224,11 +224,29 @@ small version of the idea, on the same engine. It is not the BMAD package itself
 | prd | `pm` | `docs/prd.md` - what to build, as numbered requirements | yes |
 | architecture | `architect` | `docs/architecture.md` - files, functions, decisions | yes |
 | stories | `pm` | `docs/stories.md` - small stories with acceptance criteria | no (only its file write) |
-| build | `coder` | the code, for all stories at once | no (only its file writes) |
+| **for each story:** | | | |
+| build | `coder` | the code and tests for this story only | no (only its file writes) |
 | test | none | pytest's result; failures go back to build | yes, each run |
 | review | `reviewer` | score and problems; failures go back to build | no |
 
-Left out: building one story at a time, and layered customization of a role.
+Each story must pass its tests and review before the next one starts. Every test run includes the
+earlier stories' tests, so a story that breaks an earlier one is caught. `--resume` continues at the
+story that stopped.
+
+Two settings make the loop, and any workflow can use them:
+
+```yaml
+- id: stories
+  must_write: docs/stories.md
+  split: true             # cut the document at its "## S1 - title" headings (at most 10)
+- id: build
+  for_each: stories       # repeat for each story; {item} in the prompt is the current one
+```
+
+Neighbouring stages with the same `for_each` repeat together. Their outputs and failure counts start
+clean for each story.
+
+Left out: layered customization of a role.
 
 ### Running tests
 
@@ -312,4 +330,3 @@ broker asks you before every call.
 ## Next steps
 
 1. Save and resume sessions (`.mini/sessions/`)
-2. Building BMAD stories one at a time

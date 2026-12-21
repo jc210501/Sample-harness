@@ -79,10 +79,12 @@ def test_bmad_hands_each_document_to_the_next_role(start):
     client = start(
         *wrote("docs/prd.md", "THE PRD"),
         *wrote("docs/architecture.md", "THE DESIGN"),
-        *wrote("docs/stories.md", "THE STORIES"),
+        *wrote("docs/stories.md", "# Stories\n## S1 - add\nADD IT\n\n## S2 - divide\nDIVIDE IT"),
         *wrote("calc.py"),
         review(4, "high"),
         *wrote("calc.py"),
+        review(9),
+        *wrote("div.py"),
         review(9),
         workflow="bmad",
     )
@@ -91,9 +93,13 @@ def test_bmad_hands_each_document_to_the_next_role(start):
     design, stories, build, check, fix = (prompt(client.requests[i]) for i in (2, 4, 6, 8, 9))
     assert "THE PRD" in design
     assert "THE PRD" in stories and "THE DESIGN" in stories
-    assert "THE DESIGN" in build and "THE STORIES" in build
-    assert "THE STORIES" in check and "- calc.py" in check
+    assert "THE DESIGN" in build and "ADD IT" in build and "DIVIDE IT" not in build
+    assert "ADD IT" in check and "- calc.py" in check
     assert "[high] calc.py: high bug" in fix  # a failed review goes back to the coder, not to the pm
+    second, second_check = prompt(client.requests[12]), prompt(client.requests[14])
+    assert "DIVIDE IT" in second and "ADD IT" not in second
+    assert "high bug" not in second and "Score" not in second  # S1's reviews are not carried into S2
+    assert "- div.py" in second_check and "- calc.py" not in second_check
 
 
 def test_failed_review_sends_problems_back_then_passes(start):

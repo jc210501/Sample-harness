@@ -1,8 +1,8 @@
 # A small BMAD-style flow: each role hands a document to the next.
 # Run: python -m harness --workflow bmad
 #
-#   pm (prd) -> architect (architecture) -> pm (stories) -> coder (build)
-#   -> tests (no agent) -> reviewer (review)
+#   pm (prd) -> architect (architecture) -> pm (stories) -> for each story:
+#                                                             coder (build) -> tests (no agent) -> reviewer (review)
 #
 # Placeholders work as described in build.yaml.
 id: bmad
@@ -35,6 +35,7 @@ stages:
     type: write
     agent: pm
     must_write: docs/stories.md
+    split: true             # gate: the file must have a heading like "## S1 - title" for each story
     prompt: |
       Approved requirements:
       {prd}
@@ -43,26 +44,32 @@ stages:
       {architecture}
 
       Split the work into at most 4 small user stories, in build order, and write them to
-      docs/stories.md (at most 35 lines) using the fs_write tool. For each story give: an id (S1, S2, ...), "As a ..., I want ...,
-      so that ...", the requirements it covers, and acceptance criteria as
+      docs/stories.md (at most 35 lines) using the fs_write tool. Fewer is better: each story must
+      add behaviour of its own that a test can check, so put documentation and code quality
+      requirements in the story they belong to.
+      Start each story with a heading exactly like "## S1 - short title" (then S2, S3, ...). Under it give:
+      "As a ..., I want ..., so that ...", the requirements it covers, and acceptance criteria as
       "Given ..., when ..., then ...". Every requirement must be covered by a story.
       Use the names from the architecture; do not invent new ones.
 
+  # The next three stages are done for S1, then for S2, and so on. {item} is the current story.
   - id: build
+    for_each: stories
     type: write
     agent: coder
     prompt: |
       Approved architecture:
       {architecture}
 
-      Stories:
-      {stories}
+      Build ONLY this story. Earlier stories are already built; later ones will be built after it:
+      {item}
 
-      Implement every story, in order, by writing the files with the fs_write tool.
-      Follow the architecture exactly. Do not change anything in docs/.
-      Also write pytest tests in tests/, in files named test_*.py. They run from the workspace folder
-      with only pytest and the standard library installed.
-      Cover every acceptance criterion with a test.
+      First list the workspace and read the files you will change: they hold the earlier stories, and
+      fs_write replaces a whole file, so keep what is there. Follow the architecture. Do not change
+      anything in docs/.
+      Put pytest tests for this story in a file of its own, tests/test_<story id>.py (for example
+      tests/test_s1.py), with a test for every acceptance criterion. They run from the workspace folder
+      with only pytest and the standard library installed. All earlier tests must still pass.
 
       Latest test run (fix every failure in the code; change a test only if the test is wrong):
       {test}
@@ -71,11 +78,13 @@ stages:
       {review}
 
   - id: test
-    type: test              # gate: pytest really runs, and at least one test passes and none fail
+    for_each: stories
+    type: test              # gate: pytest really runs ALL tests, so a story that breaks an earlier one fails
     on_fail: build          # send the output back to this stage
-    max_tries: 3
+    max_tries: 3            # counted per story
 
   - id: review
+    for_each: stories
     type: review
     agent: reviewer
     min_score: 8
@@ -85,10 +94,10 @@ stages:
       Approved architecture:
       {architecture}
 
-      Stories:
-      {stories}
+      Review ONLY this story. Later stories are not built yet, so do not report them as missing:
+      {item}
 
-      Check these files against every acceptance criterion. Read each file before judging it.
+      Check these files against every acceptance criterion of the story. Read each file before judging it.
       The tests pass, so check that they test real behaviour and would fail if the code were wrong.
-      Report each unmet criterion as a high-severity problem and name its story id:
+      Report each unmet criterion as a high-severity problem:
       {build}

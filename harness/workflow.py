@@ -22,25 +22,30 @@ from .tools import safe_path
 
 NOTHING_YET = "(nothing yet)"
 REVIEW_REPLIES = 3  # chances to answer in the required format
+MAX_ITEMS = 10  # most stories one run will loop over
 
 _TEXT = {"type": "string", "minLength": 1}
 _WRITE_STAGE = {
     "type": "object",
     "properties": {
         "id": _TEXT,
+        "for_each": _TEXT,
         "type": {"const": "write"},
         "agent": _TEXT,
         "prompt": _TEXT,
         "must_write": _TEXT,
         "approval": {"type": "boolean"},
+        "split": {"const": True},
     },
     "required": ["id", "type", "agent", "prompt"],
+    "dependentRequired": {"split": ["must_write"]},
     "additionalProperties": False,
 }
 _REVIEW_STAGE = {
     "type": "object",
     "properties": {
         "id": _TEXT,
+        "for_each": _TEXT,
         "type": {"const": "review"},
         "agent": _TEXT,
         "prompt": _TEXT,
@@ -55,6 +60,7 @@ _TEST_STAGE = {  # no agent: the engine runs the tests itself, so no model can c
     "type": "object",
     "properties": {
         "id": _TEXT,
+        "for_each": _TEXT,
         "type": {"const": "test"},
         "on_fail": _TEXT,
         "max_tries": {"type": "integer", "minimum": 1, "maximum": 10},
@@ -145,17 +151,26 @@ def load_workflow(home: Path, registry: Registry, workflow_id: str) -> Workflow:
             raise WorkflowError(f"{path}: stage {number}: type must be one of {sorted(_STAGE_SCHEMAS)}")
         _check(stage, _STAGE_SCHEMAS[kind], f"{path}: stage {number}")
     ids = [s["id"] for s in stages]
-    if len(set(ids)) != len(ids) or "goal" in ids:
-        raise WorkflowError(f"{path}: stage ids must be unique, and 'goal' is reserved")
+    if len(set(ids)) != len(ids) or {"goal", "item"} & set(ids):
+        raise WorkflowError(f"{path}: stage ids must be unique, and 'goal' and 'item' are reserved")
+    loops = [s.get("for_each") for s in stages]
 
     profiles = {}
     for index, stage in enumerate(stages):
         if "on_fail" in stage and stage["on_fail"] not in [s["id"] for s in stages[:index] if s["type"] == "write"]:
             raise WorkflowError(f"stage {stage['id']!r}: on_fail must name an earlier write stage")
+        loop = loops[index]
+        if loop and loop not in [s["id"] for s in stages[:index] if s.get("split")]:
+            raise WorkflowError(f"stage {stage['id']!r}: for_each must name an earlier stage with split: true")
+        if loop and loops[index - 1] != loop and loop in loops[:index]:
+            raise WorkflowError(f"stage {stage['id']!r}: stages with the same for_each must be next to each other")
+        if "on_fail" in stage and set(loops[ids.index(stage["on_fail"]) : index + 1]) != {loop}:
+            raise WorkflowError(f"stage {stage['id']!r}: on_fail cannot jump into, out of or over a for_each loop")
         if stage["type"] == "test":
             continue
         profile = profiles[stage["id"]] = resolve_agent(home, registry, stage["agent"])
-        unknown = set(re.findall(r"\{(\w+)\}", stage["prompt"])) - {"goal", *ids}
+        unknown = set(re.findall(r"\{(\w+)\}", stage["prompt"])) - {"goal", *(["item"] if loop else [])}
+        unknown -= {i for i, other in zip(ids, loops) if other in (None, loop)}  # a loop's own outputs stay inside it
         if unknown:
             raise WorkflowError(f"stage {stage['id']!r}: unknown placeholders {sorted(unknown)}")
         if stage["type"] == "review":
@@ -168,6 +183,20 @@ def load_workflow(home: Path, registry: Registry, workflow_id: str) -> Workflow:
 def _fill(template: str, values: dict[str, str]) -> str:
     # One pass, so text that came from a model or a file is never itself expanded.
     return re.sub(r"\{(\w+)\}", lambda m: values.get(m[1], NOTHING_YET), template)
+
+
+def split_items(text: str) -> list[tuple[str, str]]:
+    """Cut a stories document into (id, text) at its "## S1 ..." headings. Raise ValueError if that can't work."""
+    starts = list(re.finditer(r"^#{1,6}[ \t]+\**(?:Story[ \t]+)?(S\d+)\b", text, re.MULTILINE | re.IGNORECASE))
+    ids = [m[1].upper() for m in starts]
+    if not ids:
+        raise ValueError('no headings like "## S1 - title" found')
+    if len(set(ids)) != len(ids):
+        raise ValueError(f"each story needs its own heading and id, found {ids}")
+    if len(ids) > MAX_ITEMS:
+        raise ValueError(f"{len(ids)} stories are too many (at most {MAX_ITEMS})")
+    ends = [m.start() for m in starts[1:]] + [len(text)]
+    return [(id_, text[m.start() : end].strip()) for id_, m, end in zip(ids, starts, ends)]
 
 
 def _parse_review(answer: str) -> dict:
@@ -216,6 +245,7 @@ class WorkflowRun:
         self.files: dict[str, list[str]] = {}
         self.failures: dict[str, int] = {}  # test or review stage -> times it failed
         self.index = 0
+        self.item = 0  # which story, while inside a for_each loop
 
     def run(self, goal: str) -> None:
         """Run every stage in order. Raises StageFailed at the first gate that cannot be passed."""
@@ -255,6 +285,8 @@ class WorkflowRun:
                 target = safe_path(self.broker.ctx, stage["must_write"])
                 if not target.is_file() or target.read_text(encoding="utf-8") != self.outputs[stage["id"]]:
                     self.say(f"  note: {stage['must_write']} was changed since; using the text that passed")
+        if self.item:
+            self.say(f"continuing at story{self._current_item()[2]}")
         self._run_stages()
 
     def _record(self, **event) -> None:
@@ -267,22 +299,50 @@ class WorkflowRun:
         kind, stage_id = event["type"], event.get("stage")
         if kind == "started":
             self.outputs, self.files, self.failures, self.index = {"goal": event["goal"]}, {}, {}, 0
+            self.item = 0
         elif kind == "files_written":  # recorded even if the stage then fails: the files are on disk
             files = self.files.setdefault(stage_id, [])
             files.extend(f for f in event["files"] if f not in files)  # a fix may touch only some of them
         elif kind == "stage_passed":
             self.outputs[stage_id] = event["output"]
-            self.index = ids.index(stage_id) + 1
+            self._advance(ids.index(stage_id))
         elif kind in ("test_failed", "review_failed"):
             self.outputs[stage_id] = event["output"]
             self.failures[stage_id] = self.failures.get(stage_id, 0) + 1
             self.index = ids.index(self.workflow.stages[ids.index(stage_id)]["on_fail"])
 
+    def _advance(self, index: int) -> None:
+        """Move on from a passed stage: usually to the next one, or back to the top of the loop for the next story."""
+        loops = [s.get("for_each") for s in self.workflow.stages]
+        loop = loops[index]
+        self.index = index + 1
+        if loop and loop not in loops[index + 1 :]:  # that was the loop's last stage
+            self.item += 1
+            if self.item < len(split_items(self.outputs[loop])):
+                self.index = loops.index(loop)
+                for stage in self.workflow.stages[self.index : index + 1]:  # each story starts clean
+                    for progress in (self.outputs, self.files, self.failures):
+                        progress.pop(stage["id"], None)
+            else:
+                self.item = 0
+
+    def _current_item(self) -> tuple[str, str, str]:
+        """(id, text, label) of the story being worked on; empty outside a loop."""
+        if self.index >= len(self.workflow.stages) or "for_each" not in self.workflow.stages[self.index]:
+            return "", "", ""
+        items = split_items(self.outputs[self.workflow.stages[self.index]["for_each"]])
+        id_, text = items[self.item]
+        return id_, text, f" {id_} ({self.item + 1} of {len(items)})"
+
+    def _prompt(self, stage: dict) -> str:
+        return _fill(stage["prompt"], {**self.outputs, "item": self._current_item()[1]})
+
     def _run_stages(self) -> None:
         stages = self.workflow.stages
         while self.index < len(stages):
             stage = stages[self.index]
-            self.say(f"\n=== {stage['id']} ({'agent: ' + stage['agent'] if 'agent' in stage else 'no agent'}) ===")
+            label = stage["id"] + self._current_item()[2]
+            self.say(f"\n=== {label} ({'agent: ' + stage['agent'] if 'agent' in stage else 'no agent'}) ===")
             if stage["type"] == "write":
                 passed, output = True, self._write_stage(stage)
             elif stage["type"] == "test":
@@ -293,7 +353,7 @@ class WorkflowRun:
                 self._record(type=f"{stage['type']}_failed", stage=stage["id"], output=output)
                 tries = self.failures[stage["id"]]
                 if tries >= stage["max_tries"]:
-                    raise StageFailed(f"{stage['id']}: still failing after {tries} tries")
+                    raise StageFailed(f"{label}: still failing after {tries} tries")
                 self.say(f"gate: FAILED (try {tries} of {stage['max_tries']}) - back to {stage['on_fail']}")
                 continue
             self._record(type="stage_passed", stage=stage["id"], output=output)
@@ -311,7 +371,7 @@ class WorkflowRun:
     def _write_stage(self, stage: dict) -> str:
         """Return the stage's output, or raise StageFailed if a gate is not met."""
         # A fresh conversation each time: stages share only the outputs named in their prompts.
-        messages = [{"role": "user", "content": _fill(stage["prompt"], self.outputs)}]
+        messages = [{"role": "user", "content": self._prompt(stage)}]
         before = len(self.broker.ctx.written)
         try:
             self.say(self._ask(stage, messages))
@@ -331,6 +391,11 @@ class WorkflowRun:
             output = target.read_text(encoding="utf-8")
             if not output.strip():
                 raise StageFailed(f"{stage['id']}: {stage['must_write']} is empty")
+        if stage.get("split"):
+            try:
+                split_items(output)
+            except ValueError as exc:
+                raise StageFailed(f"{stage['id']}: {exc}") from None
         if stage.get("approval") and not self.approve(stage.get("must_write", "files written"), output):
             raise StageFailed(f"{stage['id']}: you did not approve it")
         return output  # later stages get exactly the text that was approved
@@ -346,7 +411,7 @@ class WorkflowRun:
         return not failed, output
 
     def _review_stage(self, stage: dict) -> tuple[bool, str]:
-        prompt = f"{_fill(stage['prompt'], self.outputs)}\n\n{_REVIEW_FORMAT}"
+        prompt = f"{self._prompt(stage)}\n\n{_REVIEW_FORMAT}"
         messages = [{"role": "user", "content": prompt}]
         for _ in range(REVIEW_REPLIES):
             try:
