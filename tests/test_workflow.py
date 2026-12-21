@@ -26,9 +26,9 @@ def review(score: int, *severities: str):
 
 @pytest.fixture
 def start(registry, make_broker):
-    """Run the bundled workflow with scripted model replies."""
+    """Run a bundled workflow with scripted model replies."""
 
-    def _start(*replies, approve_writes=True, approve_plan=True, goal="a calculator"):
+    def _start(*replies, approve_writes=True, approve_plan=True, goal="a calculator", workflow="build"):
         client = FakeClient(list(replies))
         shown = []
 
@@ -37,7 +37,7 @@ def start(registry, make_broker):
             return approve_plan
 
         run = WorkflowRun(
-            load_workflow(REAL_HOME, registry, "build"),
+            load_workflow(REAL_HOME, registry, workflow),
             make_broker(approve_writes),
             lambda provider: client,
             approve,
@@ -62,6 +62,27 @@ def test_all_stages_pass(start, workspace):
     assert "THE PLAN" in build and "a calculator" in build
     assert "- calc.py" in last and "plan.md" not in last.split("judging it:")[1]
     assert [t["name"] for t in client.requests[4]["tools"]] == ["fs_list", "fs_read"]
+
+
+def test_bmad_hands_each_document_to_the_next_role(start):
+    client = start(
+        *wrote("docs/prd.md", "THE PRD"),
+        *wrote("docs/architecture.md", "THE DESIGN"),
+        *wrote("docs/stories.md", "THE STORIES"),
+        *wrote("calc.py"),
+        review(4, "high"),
+        *wrote("calc.py"),
+        review(9),
+        workflow="bmad",
+    )
+    client.run()
+    assert client.shown == [("docs/prd.md", "THE PRD"), ("docs/architecture.md", "THE DESIGN")]
+    design, stories, build, check, fix = (prompt(client.requests[i]) for i in (2, 4, 6, 8, 9))
+    assert "THE PRD" in design
+    assert "THE PRD" in stories and "THE DESIGN" in stories
+    assert "THE DESIGN" in build and "THE STORIES" in build
+    assert "THE STORIES" in check and "- calc.py" in check
+    assert "[high] calc.py: high bug" in fix  # a failed review goes back to the coder, not to the pm
 
 
 def test_failed_review_sends_problems_back_then_passes(start):

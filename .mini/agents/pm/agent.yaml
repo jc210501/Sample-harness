@@ -1,0 +1,7 @@
+id: pm
+provider: groq
+model: qwen/qwen3.8-27b
+capabilities:
+  allow: ["fs.*"]          # list and read run freely; write asks you first
+limits:
+  max_turns: 15

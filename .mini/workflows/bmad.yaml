@@ -1,0 +1,81 @@
+# A small BMAD-style flow: each role hands a document to the next.
+# Run: python -m harness --workflow bmad
+#
+#   pm (prd) -> architect (architecture) -> pm (stories) -> coder (build) -> reviewer (review)
+#
+# Placeholders work as described in build.yaml.
+id: bmad
+stages:
+  - id: prd                 # WHAT to build
+    type: write
+    agent: pm
+    must_write: docs/prd.md
+    approval: true
+    prompt: |
+      Goal: {goal}
+
+      Write a product requirements document of at most 25 lines to docs/prd.md using the fs_write tool.
+      Sections: Problem, Users, Requirements (R1, R2, ... - at most 5, one line each), Out of scope, Assumptions.
+
+  - id: architecture        # HOW to build it
+    type: write
+    agent: architect
+    must_write: docs/architecture.md
+    approval: true
+    prompt: |
+      Approved requirements:
+      {prd}
+
+      Write a design of at most 35 lines to docs/architecture.md using the fs_write tool.
+      Sections: Files, Public functions (exact signatures, no docstrings or bodies), Error handling, Decisions.
+      Say which requirement (R1, R2, ...) each part meets. Every requirement must be covered.
+
+  - id: stories             # the work, in small checkable pieces
+    type: write
+    agent: pm
+    must_write: docs/stories.md
+    prompt: |
+      Approved requirements:
+      {prd}
+
+      Approved architecture:
+      {architecture}
+
+      Split the work into at most 4 small user stories, in build order, and write them to
+      docs/stories.md (at most 35 lines) using the fs_write tool. For each story give: an id (S1, S2, ...), "As a ..., I want ...,
+      so that ...", the requirements it covers, and acceptance criteria as
+      "Given ..., when ..., then ...". Every requirement must be covered by a story.
+      Use the names from the architecture; do not invent new ones.
+
+  - id: build
+    type: write
+    agent: coder
+    prompt: |
+      Approved architecture:
+      {architecture}
+
+      Stories:
+      {stories}
+
+      Implement every story, in order, by writing the files with the fs_write tool.
+      Follow the architecture exactly. Do not change anything in docs/.
+
+      Latest review of your work (fix every problem listed; read the files first):
+      {review}
+
+  - id: review
+    type: review
+    agent: reviewer
+    min_score: 8
+    on_fail: build
+    max_tries: 3
+    prompt: |
+      Approved architecture:
+      {architecture}
+
+      Stories:
+      {stories}
+
+      Check these files against every acceptance criterion. Read each file before judging it.
+      Report each unmet criterion as a high-severity problem and name its story id:
+      {build}

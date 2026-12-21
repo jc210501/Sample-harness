@@ -1,6 +1,6 @@
 id: reviewer
 provider: groq
-model: qwen/qwen3.8-27b
+model: openai/gpt-oss-120b
 capabilities:
   allow: ["fs.read", "fs.list"]   # a critic must not be able to change the work it judges
 limits:

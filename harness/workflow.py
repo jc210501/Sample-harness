@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -15,6 +16,7 @@ from .agents import Profile, resolve_agent
 from .broker import Broker
 from .capabilities import Registry
 from .loop import run_turn
+from .runs import RunLog
 from .tools import safe_path
 
 NOTHING_YET = "(nothing yet)"
@@ -94,6 +96,11 @@ class Workflow:
     id: str
     stages: tuple[dict, ...]
     profiles: dict[str, Profile]  # stage id -> the agent that runs it
+
+    @property
+    def digest(self) -> str:
+        """Changes when any stage, prompt or gate changes. Agents are not included."""
+        return hashlib.sha256(json.dumps(self.stages, sort_keys=True).encode()).hexdigest()
 
 
 def _check(value: object, schema: dict, where: str) -> None:
@@ -192,6 +199,7 @@ class WorkflowRun:
         approve: Callable[[str, str], bool],  # (file name, its text) -> did the human approve?
         say: Callable[[str], None] = print,
         use_fallbacks: bool = True,
+        runs_dir: Path | None = None,  # where to save progress; None = don't
     ) -> None:
         self.workflow = workflow
         self.broker = broker
@@ -199,30 +207,96 @@ class WorkflowRun:
         self.approve = approve
         self.say = say
         self.use_fallbacks = use_fallbacks
+        self.runs_dir = runs_dir
+        self.log: RunLog | None = None
+        # Progress. Only _apply changes these, so a live run and a replayed one cannot differ.
         self.outputs: dict[str, str] = {}
         self.files: dict[str, list[str]] = {}
+        self.failed_reviews: dict[str, int] = {}
+        self.index = 0
 
     def run(self, goal: str) -> None:
         """Run every stage in order. Raises StageFailed at the first gate that cannot be passed."""
-        self.outputs = {"goal": goal}
-        self.files = {}
+        if self.runs_dir:
+            self.log = RunLog.create(self.runs_dir)
+        self._record(
+            type="started",
+            workflow=self.workflow.id,
+            digest=self.workflow.digest,
+            workspace=str(self.broker.ctx.root),
+            goal=goal,
+        )
+        self._run_stages()
+
+    def load_saved(self) -> None:
+        """Rebuild the progress of the latest run here from its log. Raises WorkflowError if it can't continue."""
+        log = RunLog.latest(self.runs_dir, self.workflow.id, str(self.broker.ctx.root))
+        if log is None:
+            raise WorkflowError(f"no saved run of {self.workflow.id!r} in this workspace")
+        events = log.events()
+        if events[-1]["type"] == "finished":
+            raise WorkflowError("the latest run here already finished - start a new one")
+        if events[0]["digest"] != self.workflow.digest:  # earlier stages passed different prompts or gates
+            raise WorkflowError(f"{self.workflow.id}.yaml has changed since that run - start a new one")
+        for event in events:
+            self._apply(event)
+        log.drop_partial_line()
+        self.log = log
+
+    def resume(self) -> None:
+        """Continue after load_saved(): stages that passed are not run again."""
         stages = self.workflow.stages
-        failed_reviews: dict[str, int] = {}
-        index = 0
-        while index < len(stages):
-            stage = stages[index]
+        self.say(f"goal={self.outputs['goal']}")
+        for stage in stages[: self.index]:
+            self.say(f"already passed: {stage['id']}")
+            if "must_write" in stage:
+                target = safe_path(self.broker.ctx, stage["must_write"])
+                if not target.is_file() or target.read_text(encoding="utf-8") != self.outputs[stage["id"]]:
+                    self.say(f"  note: {stage['must_write']} was changed since; using the text that passed")
+        self._run_stages()
+
+    def _record(self, **event) -> None:
+        if self.log:
+            self.log.append(event)
+        self._apply(event)
+
+    def _apply(self, event: dict) -> None:
+        ids = [s["id"] for s in self.workflow.stages]
+        kind, stage_id = event["type"], event.get("stage")
+        if kind == "started":
+            self.outputs, self.files, self.failed_reviews, self.index = {"goal": event["goal"]}, {}, {}, 0
+        elif kind == "files_written":  # recorded even if the stage then fails: the files are on disk
+            files = self.files.setdefault(stage_id, [])
+            files.extend(f for f in event["files"] if f not in files)  # a fix may touch only some of them
+        elif kind == "stage_passed":
+            self.outputs[stage_id] = event["output"]
+            self.index = ids.index(stage_id) + 1
+        elif kind == "review_failed":
+            self.outputs[stage_id] = event["output"]
+            self.failed_reviews[stage_id] = self.failed_reviews.get(stage_id, 0) + 1
+            self.index = ids.index(self.workflow.stages[ids.index(stage_id)]["on_fail"])
+
+    def _run_stages(self) -> None:
+        stages = self.workflow.stages
+        while self.index < len(stages):
+            stage = stages[self.index]
             self.say(f"\n=== {stage['id']} (agent: {stage['agent']}) ===")
             if stage["type"] == "write":
-                self._write_stage(stage)
-            elif not self._review_stage(stage):
-                tries = failed_reviews[stage["id"]] = failed_reviews.get(stage["id"], 0) + 1
-                if tries >= stage["max_tries"]:
-                    raise StageFailed(f"{stage['id']}: still failing after {tries} tries")
-                self.say(f"gate: FAILED (try {tries} of {stage['max_tries']}) - back to {stage['on_fail']}")
-                index = next(i for i, s in enumerate(stages) if s["id"] == stage["on_fail"])
-                continue
+                self._record(type="stage_passed", stage=stage["id"], output=self._write_stage(stage))
+            else:
+                review = self._review_stage(stage)
+                output = _describe(review)
+                self.say(output)
+                if not review_passes(review, stage["min_score"]):
+                    self._record(type="review_failed", stage=stage["id"], output=output)
+                    tries = self.failed_reviews[stage["id"]]
+                    if tries >= stage["max_tries"]:
+                        raise StageFailed(f"{stage['id']}: still failing after {tries} tries")
+                    self.say(f"gate: FAILED (try {tries} of {stage['max_tries']}) - back to {stage['on_fail']}")
+                    continue
+                self._record(type="stage_passed", stage=stage["id"], output=output)
             self.say("gate: passed")
-            index += 1
+        self._record(type="finished")
 
     def _ask(self, stage: dict, messages: list) -> str:
         profile = self.workflow.profiles[stage["id"]]
@@ -232,17 +306,19 @@ class WorkflowRun:
             raise StageFailed(f"{stage['id']}: {last_line}")
         return answer
 
-    def _write_stage(self, stage: dict) -> None:
+    def _write_stage(self, stage: dict) -> str:
+        """Return the stage's output, or raise StageFailed if a gate is not met."""
         # A fresh conversation each time: stages share only the outputs named in their prompts.
         messages = [{"role": "user", "content": _fill(stage["prompt"], self.outputs)}]
-        self.say(self._ask(stage, messages))
-
-        written = _files_written(messages, self.broker)
+        try:
+            self.say(self._ask(stage, messages))
+        finally:  # also when the API fails or you press Ctrl+C part-way
+            written = _files_written(messages, self.broker)
+            if written:
+                self._record(type="files_written", stage=stage["id"], files=written)
         if not written:
             raise StageFailed(f"{stage['id']}: no file was written")
-        files = self.files.setdefault(stage["id"], [])
-        files.extend(f for f in written if f not in files)  # a fix may touch only some of the files
-        output = "\n".join(f"- {f}" for f in files)
+        output = "\n".join(f"- {f}" for f in self.files[stage["id"]])
 
         if "must_write" in stage:
             target = safe_path(self.broker.ctx, stage["must_write"])
@@ -253,19 +329,14 @@ class WorkflowRun:
                 raise StageFailed(f"{stage['id']}: {stage['must_write']} is empty")
         if stage.get("approval") and not self.approve(stage.get("must_write", "files written"), output):
             raise StageFailed(f"{stage['id']}: you did not approve it")
-        self.outputs[stage["id"]] = output  # later stages get exactly the text that was approved
+        return output  # later stages get exactly the text that was approved
 
-    def _review_stage(self, stage: dict) -> bool:
+    def _review_stage(self, stage: dict) -> dict:
         prompt = f"{_fill(stage['prompt'], self.outputs)}\n\n{_REVIEW_FORMAT}"
         messages = [{"role": "user", "content": prompt}]
         for _ in range(REVIEW_REPLIES):
             try:
-                review = _parse_review(self._ask(stage, messages))
-                break
+                return _parse_review(self._ask(stage, messages))
             except ValueError as exc:
                 messages.append({"role": "user", "content": f"Invalid review: {exc}. {_REVIEW_FORMAT}"})
-        else:
-            raise StageFailed(f"{stage['id']}: the reviewer never gave a valid review")
-        self.outputs[stage["id"]] = _describe(review)
-        self.say(self.outputs[stage["id"]])
-        return review_passes(review, stage["min_score"])
+        raise StageFailed(f"{stage['id']}: the reviewer never gave a valid review")

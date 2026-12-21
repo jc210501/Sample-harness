@@ -12,12 +12,24 @@ python -m venv .venv
 .\.venv\Scripts\python -m pip install -r requirements-dev.txt
 ```
 
-Credentials: the bundled agents run `qwen/qwen3.8-27b` on Groq. Put your key in
+Credentials: the bundled agents run on Groq (`openai/gpt-oss-120b` for `reviewer`,
+`qwen/qwen3.8-27b` for the rest). Put your key in
 a `.env` file in the project root (gitignored), or set it in your shell:
 
 ```
 GROQ_API_KEY=...
 ```
+
+To run an agent on OpenRouter instead, add `OPENROUTER_API_KEY=...` to `.env` and set
+this in its `agent.yaml`:
+
+```yaml
+provider: openrouter
+model: prime-intellect/intellect-4:free
+```
+
+Free OpenRouter models share a pool that is often busy. The harness waits and retries for
+about a minute before it gives up.
 
 To run an agent on Claude instead, set `provider: anthropic` and
 `model: claude-opus-5-5` in its `agent.yaml`, then either:
@@ -82,8 +94,9 @@ you ──► agent loop (harness/loop.py)
 | `harness/agents.py` | Loads `agent.yaml` + `system.md`, attaches skills, resolves the exact grants |
 | `harness/broker.py` | Policy, approval, audit, redaction - the single checkpoint |
 | `harness/loop.py` | The agent loop (model -> tools -> model) with a turn limit |
-| `harness/providers.py` | Picks the model provider; translates the loop's messages to and from Groq |
+| `harness/providers.py` | Picks the model provider; translates the loop's messages to and from Groq and OpenRouter |
 | `harness/workflow.py` | Runs agents stage by stage and decides whether each stage passed |
+| `harness/runs.py` | Saves each workflow step to an append-only log, so a stopped run can resume |
 | `harness/__main__.py` | The CLI |
 
 ### Effect classes
@@ -111,7 +124,7 @@ An agent lives in `.mini/agents/<id>/`:
 ```yaml
 # agent.yaml
 id: coder
-provider: groq        # or anthropic
+provider: groq        # or openrouter, anthropic
 model: qwen/qwen3.8-27b
 capabilities:
   allow: ["fs.*"]     # wildcards allowed; exact names must exist
@@ -149,7 +162,42 @@ plan --gate--> build --gate--> review --gate--> done
 - A review stage refuses to load if its agent has any tool that can change things.
 - File writes still ask you first. Declining one stops the workflow.
 - The build gate does not run the code, and the score is the reviewer model's opinion.
-- A run is not saved: if it stops, it starts again from the plan. Files already written stay.
+
+#### Resume a stopped run
+
+If a run stops (rate limit, Ctrl+C, a declined approval), use the same command with `--resume`
+instead of `--goal`. Stages that passed are not run again; the one that stopped starts over.
+
+```powershell
+.\.venv\Scripts\python -m harness --workflow build --workspace ..\calc-demo --resume
+```
+
+- Each step is added to `.mini/runs/<time>.jsonl` (gitignored) as it happens. Resuming replays that file.
+- It continues the latest run of that workflow in that workspace.
+- You can change an agent first, for example its model. If the workflow file itself changed, start a new run.
+- Later stages use the document text that passed, even if you edited the file since (you get a note).
+- After 3 failed reviews, each resume allows one more fix and review.
+- The log holds your goal and the documents in plain text.
+
+### BMAD-style workflow
+
+[BMAD](https://github.com/bmad-code-org/BMAD-METHOD) splits software work between agents that
+play agile team roles, each handing a document to the next. `.mini/workflows/bmad.yaml` is a
+small version of the idea, on the same engine. It is not the BMAD package itself.
+
+```powershell
+.\.venv\Scripts\python -m harness --workflow bmad --workspace ..\calc-demo --goal "a calculator with add and divide"
+```
+
+| Stage | Agent | Output | You approve it? |
+|---|---|---|---|
+| prd | `pm` | `docs/prd.md` - what to build, as numbered requirements | yes |
+| architecture | `architect` | `docs/architecture.md` - files, functions, decisions | yes |
+| stories | `pm` | `docs/stories.md` - small stories with acceptance criteria | no (only its file write) |
+| build | `coder` | the code, for all stories at once | no (only its file writes) |
+| review | `reviewer` | score and problems; failures go back to build | no |
+
+Left out: building one story at a time, and layered customization of a role.
 
 ### Add a tool
 
@@ -169,4 +217,4 @@ broker asks you before every call.
 2. A policy rules file with per-agent allow/deny rules (deny wins)
 3. A `run_tests` tool limited to an allowlist of commands
 4. MCP servers wrapped as `mcp://<server>/tools/<name>` capabilities
-5. An append-only event log for crash-safe workflow runs
+5. Building BMAD stories one at a time

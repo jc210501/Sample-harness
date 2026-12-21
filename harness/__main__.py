@@ -15,7 +15,7 @@ from .agents import AgentError, resolve_agent
 from .broker import Approver, Broker
 from .capabilities import Capability, Registry
 from .loop import run_turn
-from .providers import make_client
+from .providers import MissingCredentials, OpenRouterError, make_client
 from .tools import register_builtin_tools
 from .workflow import StageFailed, WorkflowError, WorkflowRun, load_workflow
 
@@ -26,6 +26,7 @@ ENV_FILE = CONFIG_HOME.parent / ".env"
 NO_CREDENTIALS = {
     "groq": "error: no valid API credentials - set GROQ_API_KEY in .env or your shell",
     "anthropic": "error: no valid API credentials - run `ant auth login` or set ANTHROPIC_API_KEY",
+    "openrouter": "error: no valid API credentials - set OPENROUTER_API_KEY in .env or your shell",
 }
 
 
@@ -65,6 +66,12 @@ def approve_output(name: str, content: str) -> bool:
 
 def _api_failure(exc: Exception) -> tuple[str, bool]:
     """(message, are credentials the problem?) for a failed API call. Anything else is re-raised."""
+    if isinstance(exc, OpenRouterError):
+        if exc.status_code == 401:
+            return NO_CREDENTIALS["openrouter"], True
+        if exc.status_code is None:
+            return "error: could not reach the API - check your network", False
+        return f"error: API returned {exc.status_code}: {exc.message}", False
     provider = "groq" if isinstance(exc, groq.GroqError) else "anthropic"
     if isinstance(exc, (anthropic.AuthenticationError, groq.AuthenticationError)):
         return NO_CREDENTIALS[provider], True
@@ -77,25 +84,29 @@ def _api_failure(exc: Exception) -> tuple[str, bool]:
     raise exc
 
 
-def run_workflow(run: WorkflowRun, goal: str | None) -> int:
+def run_workflow(run: WorkflowRun, goal: str | None, resume: bool = False) -> int:
     """Exit code 0 only if every stage passed its gate."""
     try:
-        goal = (goal or input("\ngoal> ")).strip()
-        if not goal:
-            print("error: a workflow needs a goal", file=sys.stderr)
-            return 2
-        run.run(goal)
+        if resume:
+            run.resume()
+        else:
+            goal = (goal or input("\ngoal> ")).strip()
+            if not goal:
+                print("error: a workflow needs a goal", file=sys.stderr)
+                return 2
+            run.run(goal)
     except StageFailed as exc:
         print(f"\nworkflow stopped - {exc}")
-        return 1
     except (EOFError, KeyboardInterrupt):
         print("\nworkflow stopped - interrupted")
-        return 1
     except Exception as exc:  # noqa: BLE001 - _api_failure re-raises what it does not recognise
         print(_api_failure(exc)[0], file=sys.stderr)
-        return 1
-    print("\nworkflow finished - every gate passed")
-    return 0
+    else:
+        print("\nworkflow finished - every gate passed")
+        return 0
+    if run.log:
+        print("progress is saved - to continue, run the same command with --resume instead of --goal")
+    return 1
 
 
 def main() -> int:
@@ -103,6 +114,7 @@ def main() -> int:
     parser.add_argument("agent", nargs="?", help="agent id under .mini/agents/ (default: coder)")
     parser.add_argument("--workflow", metavar="ID", help="run .mini/workflows/<ID>.yaml instead of chatting with one agent")
     parser.add_argument("--goal", help="what the workflow should achieve (asked for if left out)")
+    parser.add_argument("--resume", action="store_true", help="continue the latest unfinished run of --workflow in this workspace")
     parser.add_argument("--workspace", default=".", help="folder the agent may work in (default: current folder)")
     parser.add_argument("--no-fallbacks", action="store_true", help="disable server-side refusal fallbacks (Anthropic only)")
     opts = parser.parse_args()
@@ -110,6 +122,8 @@ def main() -> int:
         parser.error("give an agent or --workflow, not both")
     if opts.goal and not opts.workflow:
         parser.error("--goal needs --workflow")
+    if opts.resume and (opts.goal or not opts.workflow):
+        parser.error("--resume needs --workflow, and keeps the goal of the saved run")
 
     for stream in (sys.stdout, sys.stderr):  # piped output on Windows is cp1252; don't crash on other characters
         stream.reconfigure(errors="replace")
@@ -140,15 +154,28 @@ def main() -> int:
     load_dotenv(ENV_FILE)  # variables already set in the shell win
     try:
         clients = {provider: make_client(provider) for provider in providers}
-    except groq.GroqError:  # raised when GROQ_API_KEY is missing
-        print(NO_CREDENTIALS["groq"], file=sys.stderr)
+    except MissingCredentials as exc:
+        print(NO_CREDENTIALS[exc.provider], file=sys.stderr)
         return 1
 
     if opts.workflow:
         print(f"workflow={workflow.id}  stages={' -> '.join(s['id'] for s in workflow.stages)}")
         print(f"workspace={workspace}")
-        run = WorkflowRun(workflow, broker, clients.__getitem__, approve_output, use_fallbacks=not opts.no_fallbacks)
-        return run_workflow(run, opts.goal)
+        run = WorkflowRun(
+            workflow,
+            broker,
+            clients.__getitem__,
+            approve_output,
+            use_fallbacks=not opts.no_fallbacks,
+            runs_dir=CONFIG_HOME / "runs",
+        )
+        if opts.resume:
+            try:
+                run.load_saved()
+            except WorkflowError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
+        return run_workflow(run, opts.goal, opts.resume)
 
     print(f"agent={profile.id}  provider={profile.provider}  model={profile.model}  tools={sorted(profile.capabilities)}")
     print(f"workspace={workspace}  (type 'exit' to quit)")
