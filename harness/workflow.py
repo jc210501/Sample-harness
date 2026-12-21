@@ -13,7 +13,7 @@ import jsonschema
 import yaml
 
 from .agents import Profile, resolve_agent
-from .broker import Broker
+from .broker import DECLINED, Broker
 from .capabilities import Registry
 from .loop import run_turn
 from .runs import RunLog
@@ -50,6 +50,20 @@ _REVIEW_STAGE = {
     "required": ["id", "type", "agent", "prompt", "min_score", "on_fail", "max_tries"],
     "additionalProperties": False,
 }
+_TEST_STAGE = {  # no agent: the engine runs the tests itself, so no model can claim they passed
+    "type": "object",
+    "properties": {
+        "id": _TEXT,
+        "type": {"const": "test"},
+        "on_fail": _TEXT,
+        "max_tries": {"type": "integer", "minimum": 1, "maximum": 10},
+    },
+    "required": ["id", "type", "on_fail", "max_tries"],
+    "additionalProperties": False,
+}
+_STAGE_SCHEMAS = {"write": _WRITE_STAGE, "review": _REVIEW_STAGE, "test": _TEST_STAGE}
+# Test stages go through the broker like any agent, so they are approved and audited the same way.
+_ENGINE = Profile("workflow", "", "", "", frozenset({"tests.run"}), (), 1)
 _WORKFLOW_SCHEMA = {
     "type": "object",
     "properties": {"id": _TEXT, "stages": {"type": "array", "minItems": 1, "items": {"type": "object"}}},
@@ -95,7 +109,7 @@ class StageFailed(RuntimeError):
 class Workflow:
     id: str
     stages: tuple[dict, ...]
-    profiles: dict[str, Profile]  # stage id -> the agent that runs it
+    profiles: dict[str, Profile]  # stage id -> the agent that runs it (test stages have none)
 
     @property
     def digest(self) -> str:
@@ -125,20 +139,25 @@ def load_workflow(home: Path, registry: Registry, workflow_id: str) -> Workflow:
 
     stages = spec["stages"]
     for number, stage in enumerate(stages, 1):
-        _check(stage, _REVIEW_STAGE if stage.get("type") == "review" else _WRITE_STAGE, f"{path}: stage {number}")
+        kind = stage.get("type")
+        if kind not in _STAGE_SCHEMAS:
+            raise WorkflowError(f"{path}: stage {number}: type must be one of {sorted(_STAGE_SCHEMAS)}")
+        _check(stage, _STAGE_SCHEMAS[kind], f"{path}: stage {number}")
     ids = [s["id"] for s in stages]
     if len(set(ids)) != len(ids) or "goal" in ids:
         raise WorkflowError(f"{path}: stage ids must be unique, and 'goal' is reserved")
 
     profiles = {}
     for index, stage in enumerate(stages):
+        if "on_fail" in stage and stage["on_fail"] not in [s["id"] for s in stages[:index] if s["type"] == "write"]:
+            raise WorkflowError(f"stage {stage['id']!r}: on_fail must name an earlier write stage")
+        if stage["type"] == "test":
+            continue
         profile = profiles[stage["id"]] = resolve_agent(home, registry, stage["agent"])
         unknown = set(re.findall(r"\{(\w+)\}", stage["prompt"])) - {"goal", *ids}
         if unknown:
             raise WorkflowError(f"stage {stage['id']!r}: unknown placeholders {sorted(unknown)}")
         if stage["type"] == "review":
-            if stage["on_fail"] not in [s["id"] for s in stages[:index] if s["type"] == "write"]:
-                raise WorkflowError(f"stage {stage['id']!r}: on_fail must name an earlier write stage")
             risky = [c for c in sorted(profile.capabilities) if registry.get(c).effect not in ("pure", "read")]
             if risky:  # a critic that can edit could change the work it is judging
                 raise WorkflowError(f"stage {stage['id']!r}: reviewer {profile.id!r} must be read-only, has {risky}")
@@ -212,7 +231,7 @@ class WorkflowRun:
         # Progress. Only _apply changes these, so a live run and a replayed one cannot differ.
         self.outputs: dict[str, str] = {}
         self.files: dict[str, list[str]] = {}
-        self.failed_reviews: dict[str, int] = {}
+        self.failures: dict[str, int] = {}  # test or review stage -> times it failed
         self.index = 0
 
     def run(self, goal: str) -> None:
@@ -264,37 +283,37 @@ class WorkflowRun:
         ids = [s["id"] for s in self.workflow.stages]
         kind, stage_id = event["type"], event.get("stage")
         if kind == "started":
-            self.outputs, self.files, self.failed_reviews, self.index = {"goal": event["goal"]}, {}, {}, 0
+            self.outputs, self.files, self.failures, self.index = {"goal": event["goal"]}, {}, {}, 0
         elif kind == "files_written":  # recorded even if the stage then fails: the files are on disk
             files = self.files.setdefault(stage_id, [])
             files.extend(f for f in event["files"] if f not in files)  # a fix may touch only some of them
         elif kind == "stage_passed":
             self.outputs[stage_id] = event["output"]
             self.index = ids.index(stage_id) + 1
-        elif kind == "review_failed":
+        elif kind in ("test_failed", "review_failed"):
             self.outputs[stage_id] = event["output"]
-            self.failed_reviews[stage_id] = self.failed_reviews.get(stage_id, 0) + 1
+            self.failures[stage_id] = self.failures.get(stage_id, 0) + 1
             self.index = ids.index(self.workflow.stages[ids.index(stage_id)]["on_fail"])
 
     def _run_stages(self) -> None:
         stages = self.workflow.stages
         while self.index < len(stages):
             stage = stages[self.index]
-            self.say(f"\n=== {stage['id']} (agent: {stage['agent']}) ===")
+            self.say(f"\n=== {stage['id']} ({'agent: ' + stage['agent'] if 'agent' in stage else 'no agent'}) ===")
             if stage["type"] == "write":
-                self._record(type="stage_passed", stage=stage["id"], output=self._write_stage(stage))
+                passed, output = True, self._write_stage(stage)
+            elif stage["type"] == "test":
+                passed, output = self._test_stage(stage)
             else:
-                review = self._review_stage(stage)
-                output = _describe(review)
-                self.say(output)
-                if not review_passes(review, stage["min_score"]):
-                    self._record(type="review_failed", stage=stage["id"], output=output)
-                    tries = self.failed_reviews[stage["id"]]
-                    if tries >= stage["max_tries"]:
-                        raise StageFailed(f"{stage['id']}: still failing after {tries} tries")
-                    self.say(f"gate: FAILED (try {tries} of {stage['max_tries']}) - back to {stage['on_fail']}")
-                    continue
-                self._record(type="stage_passed", stage=stage["id"], output=output)
+                passed, output = self._review_stage(stage)
+            if not passed:
+                self._record(type=f"{stage['type']}_failed", stage=stage["id"], output=output)
+                tries = self.failures[stage["id"]]
+                if tries >= stage["max_tries"]:
+                    raise StageFailed(f"{stage['id']}: still failing after {tries} tries")
+                self.say(f"gate: FAILED (try {tries} of {stage['max_tries']}) - back to {stage['on_fail']}")
+                continue
+            self._record(type="stage_passed", stage=stage["id"], output=output)
             self.say("gate: passed")
         self._record(type="finished")
 
@@ -331,12 +350,23 @@ class WorkflowRun:
             raise StageFailed(f"{stage['id']}: you did not approve it")
         return output  # later stages get exactly the text that was approved
 
-    def _review_stage(self, stage: dict) -> dict:
+    def _test_stage(self, stage: dict) -> tuple[bool, str]:
+        """The test gate: the test run's own result decides, with no model involved."""
+        output, failed = self.broker.invoke(_ENGINE, "tests_run", {})
+        if failed and output == DECLINED:
+            raise StageFailed(f"{stage['id']}: you declined to run the tests")
+        self.say(output)
+        return not failed, output
+
+    def _review_stage(self, stage: dict) -> tuple[bool, str]:
         prompt = f"{_fill(stage['prompt'], self.outputs)}\n\n{_REVIEW_FORMAT}"
         messages = [{"role": "user", "content": prompt}]
         for _ in range(REVIEW_REPLIES):
             try:
-                return _parse_review(self._ask(stage, messages))
+                review = _parse_review(self._ask(stage, messages))
             except ValueError as exc:
                 messages.append({"role": "user", "content": f"Invalid review: {exc}. {_REVIEW_FORMAT}"})
+                continue
+            self.say(_describe(review))
+            return review_passes(review, stage["min_score"]), _describe(review)
         raise StageFailed(f"{stage['id']}: the reviewer never gave a valid review")

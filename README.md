@@ -12,24 +12,26 @@ python -m venv .venv
 .\.venv\Scripts\python -m pip install -r requirements-dev.txt
 ```
 
-Credentials: the bundled agents run on Groq (`openai/gpt-oss-120b` for `reviewer`,
-`qwen/qwen3.8-27b` for the rest). Put your key in
-a `.env` file in the project root (gitignored), or set it in your shell:
+Credentials: the bundled agents run `prime-intellect/intellect-4` on OpenRouter. This is a
+paid model, so every run charges your OpenRouter account. Put your key in a `.env` file in the
+project root (gitignored), or set it in your shell:
 
 ```
-GROQ_API_KEY=...
+OPENROUTER_API_KEY=...
 ```
 
-To run an agent on OpenRouter instead, add `OPENROUTER_API_KEY=...` to `.env` and set
-this in its `agent.yaml`:
+When OpenRouter is busy, the harness waits and retries for about a minute before it gives up.
+Its free models (ids ending in `:free`) share a pool that is often busy.
+
+To run an agent on Groq instead, add `GROQ_API_KEY=...` to `.env` and set this in its
+`agent.yaml`:
 
 ```yaml
-provider: openrouter
-model: prime-intellect/intellect-4:free
+provider: groq
+model: qwen/qwen3.8-27b
 ```
 
-Free OpenRouter models share a pool that is often busy. The harness waits and retries for
-about a minute before it gives up.
+These are also the defaults when an `agent.yaml` names no provider or model.
 
 To run an agent on Claude instead, set `provider: anthropic` and
 `model: claude-opus-5-5` in its `agent.yaml`, then either:
@@ -43,12 +45,12 @@ To run an agent on Claude instead, set `provider: anthropic` and
 ## Run
 
 ```powershell
-.\.venv\Scripts\python -m harness coder                 # can read, list and write (write asks first)
+.\.venv\Scripts\python -m harness coder                 # can read, list, write and run tests (the last two ask first)
 .\.venv\Scripts\python -m harness reader                # read-only
 .\.venv\Scripts\python -m harness coder --workspace ..\some-project
 ```
 
-Run the Plan -> Build -> Review workflow:
+Run the Plan -> Build -> Test -> Review workflow:
 
 ```powershell
 mkdir ..\calc-demo
@@ -91,6 +93,7 @@ you ──► agent loop (harness/loop.py)
 |---|---|
 | `harness/capabilities.py` | `Capability` (stable ID, schema, effect, handler) and the frozen `Registry` |
 | `harness/tools.py` | Built-in tools `fs.list`, `fs.read`, `fs.write`, confined to the workspace |
+| `harness/testing.py` | The `tests.run` tool: runs pytest in the workspace with one fixed command |
 | `harness/agents.py` | Loads `agent.yaml` + `system.md`, attaches skills, resolves the exact grants |
 | `harness/broker.py` | Policy, approval, audit, redaction - the single checkpoint |
 | `harness/loop.py` | The agent loop (model -> tools -> model) with a turn limit |
@@ -124,8 +127,8 @@ An agent lives in `.mini/agents/<id>/`:
 ```yaml
 # agent.yaml
 id: coder
-provider: groq        # or openrouter, anthropic
-model: qwen/qwen3.8-27b
+provider: openrouter  # or groq, anthropic
+model: prime-intellect/intellect-4
 capabilities:
   allow: ["fs.*"]     # wildcards allowed; exact names must exist
   deny: []
@@ -146,22 +149,24 @@ A workflow is a fixed list of stages in `.mini/workflows/<id>.yaml`. An agent do
 work in each stage; code checks a gate before the next one starts.
 
 ```
-plan --gate--> build --gate--> review --gate--> done
-                 ^               |
-                 +-- problems ---+   (stops after 3 failed reviews)
+plan --gate--> build --gate--> test --gate--> review --gate--> done
+                 ^               |               |
+                 +-- failures ---+-- problems ---+   (stops after 3 failures of either)
 ```
 
 | Stage | Agent | Gate |
 |---|---|---|
 | plan | `coder` | `plan.md` was written in this stage, is not empty, and you approve it |
 | build | `coder` | at least one file was written |
+| test | none - the engine runs pytest | at least one test passed and none failed |
 | review | `reviewer` (read-only) | score is 8 or more and no high-severity problem |
 
 - Gates use tool results, not the model's claims about what it did.
 - Each stage starts a fresh conversation. It sees only what its prompt names, such as `{plan}`.
 - A review stage refuses to load if its agent has any tool that can change things.
 - File writes still ask you first. Declining one stops the workflow.
-- The build gate does not run the code, and the score is the reviewer model's opinion.
+- The coder writes the tests too, so passing them proves only what they check. The reviewer is asked to
+  judge the tests, and its score is a model's opinion.
 
 #### Resume a stopped run
 
@@ -176,7 +181,7 @@ instead of `--goal`. Stages that passed are not run again; the one that stopped 
 - It continues the latest run of that workflow in that workspace.
 - You can change an agent first, for example its model. If the workflow file itself changed, start a new run.
 - Later stages use the document text that passed, even if you edited the file since (you get a note).
-- After 3 failed reviews, each resume allows one more fix and review.
+- After 3 failed test runs or reviews, each resume allows one more fix and review.
 - The log holds your goal and the documents in plain text.
 
 ### BMAD-style workflow
@@ -195,9 +200,18 @@ small version of the idea, on the same engine. It is not the BMAD package itself
 | architecture | `architect` | `docs/architecture.md` - files, functions, decisions | yes |
 | stories | `pm` | `docs/stories.md` - small stories with acceptance criteria | no (only its file write) |
 | build | `coder` | the code, for all stories at once | no (only its file writes) |
+| test | none | pytest's result; failures go back to build | yes, each run |
 | review | `reviewer` | score and problems; failures go back to build | no |
 
 Left out: building one story at a time, and layered customization of a role.
+
+### Running tests
+
+`tests.run` runs pytest in the workspace and takes no input, so a model cannot choose the command.
+It asks you every time, stops after 60 seconds, and does not pass your API keys to the tests.
+
+**It is not a sandbox.** Test code written by a model runs as you: it can read and change any file you
+can, and use the network. Read the files before you approve, or run the harness in a container.
 
 ### Add a tool
 
@@ -215,6 +229,5 @@ broker asks you before every call.
 
 1. Save and resume sessions (`.mini/sessions/`)
 2. A policy rules file with per-agent allow/deny rules (deny wins)
-3. A `run_tests` tool limited to an allowlist of commands
-4. MCP servers wrapped as `mcp://<server>/tools/<name>` capabilities
-5. Building BMAD stories one at a time
+3. MCP servers wrapped as `mcp://<server>/tools/<name>` capabilities
+4. Building BMAD stories one at a time

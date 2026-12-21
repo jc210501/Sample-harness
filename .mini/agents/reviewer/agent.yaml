@@ -1,6 +1,6 @@
 id: reviewer
-provider: groq
-model: openai/gpt-oss-120b
+provider: openrouter
+model: prime-intellect/intellect-4
 capabilities:
   allow: ["fs.read", "fs.list"]   # a critic must not be able to change the work it judges
 limits:

@@ -1,7 +1,8 @@
-# Plan -> Build -> Review. Run: python -m harness --workflow build
+# Plan -> Build -> Test -> Review. Run: python -m harness --workflow build
 #
 # In a prompt, {goal} is what the user asked for, and {<stage id>} is that stage's latest output:
 #   write stage with must_write -> that file's text;  other write stage -> the list of files it wrote
+#   test stage                  -> the end of pytest's output
 #   review stage                -> the score and problems it reported
 id: build
 stages:
@@ -26,9 +27,19 @@ stages:
       {plan}
 
       Carry out the plan by writing the files with the fs_write tool. Do not change plan.md.
+      Also write pytest tests in tests/, in files named test_*.py. They run from the workspace folder
+      with only pytest and the standard library installed.
+
+      Latest test run (fix every failure in the code; change a test only if the test is wrong):
+      {test}
 
       Latest review of your work (fix every problem listed; read the files first):
       {review}
+
+  - id: test
+    type: test              # gate: pytest really runs, and at least one test passes and none fail
+    on_fail: build          # send the output back to this stage
+    max_tries: 3
 
   - id: review
     type: review
@@ -42,5 +53,6 @@ stages:
       Approved plan:
       {plan}
 
-      Review these files against the plan. Read each one before judging it:
+      Review these files against the plan. Read each one before judging it. The tests pass, so check
+      that they test real behaviour and would fail if the code were wrong:
       {build}

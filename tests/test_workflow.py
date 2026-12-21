@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from harness.testing import TestsFailed
 from harness.workflow import StageFailed, WorkflowError, WorkflowRun, load_workflow, review_passes
 from tests.conftest import FakeClient, response, text, tool_use, write
 
@@ -25,10 +26,20 @@ def review(score: int, *severities: str):
 
 
 @pytest.fixture
-def start(registry, make_broker):
-    """Run a bundled workflow with scripted model replies."""
+def start(registry, make_broker, monkeypatch):
+    """Run a bundled workflow with scripted model replies and test results (default: tests pass)."""
 
-    def _start(*replies, approve_writes=True, approve_plan=True, goal="a calculator", workflow="build"):
+    def _start(*replies, approve_writes=True, approve_plan=True, goal="a calculator", workflow="build", tests=()):
+        results = iter(tests or ())
+
+        def fake_pytest(root):
+            failure = next(results, None)
+            if failure:
+                raise TestsFailed(failure)
+            return "1 passed"
+
+        if tests is not None:  # None: run pytest for real
+            monkeypatch.setattr("harness.testing.run_pytest", fake_pytest)
         client = FakeClient(list(replies))
         shown = []
 
@@ -60,7 +71,7 @@ def test_all_stages_pass(start, workspace):
     assert (workspace / "calc.py").exists()
     build, last = prompt(client.requests[2]), prompt(client.requests[4])
     assert "THE PLAN" in build and "a calculator" in build
-    assert "- calc.py" in last and "plan.md" not in last.split("judging it:")[1]
+    assert "- calc.py" in last and "plan.md" not in last.split("judging it.")[1]
     assert [t["name"] for t in client.requests[4]["tools"]] == ["fs_list", "fs_read"]
 
 
@@ -92,6 +103,45 @@ def test_failed_review_sends_problems_back_then_passes(start):
     client.run()
     assert "[high] calc.py: high bug" in prompt(client.requests[5])
     assert "- calc.py\n- util.py" in prompt(client.requests[7])  # the untouched file is reviewed again too
+
+
+def test_failing_tests_go_back_to_build_without_asking_the_reviewer(start):
+    client = start(
+        *wrote("plan.md"), *wrote("calc.py"), *wrote("calc.py"), review(9), tests=["assert 1 == 2"]
+    )
+    client.run()
+    assert "assert 1 == 2" in prompt(client.requests[4])  # the coder's second try sees the real output
+    assert len(client.requests) == 7
+
+
+def test_real_pytest_catches_a_bug_and_accepts_the_fix(start, workspace):
+    test_file = "from calc import add\n\ndef test_add():\n    assert add(2, 3) == 5\n"
+    client = start(
+        *wrote("plan.md"),
+        wrote("calc.py", "def add(a, b):\n    return a - b\n")[0],
+        *wrote("tests/test_calc.py", test_file),
+        *wrote("calc.py", "def add(a, b):\n    return a + b\n"),
+        review(9),
+        tests=None,
+    )
+    client.run()
+    assert "1 failed" in prompt(client.requests[5])
+    audit = (client.broker.audit_path).read_text(encoding="utf-8").splitlines()
+    runs = [json.loads(line) for line in audit if "tests.run" in line]
+    assert [(r["agent"], r["is_error"]) for r in runs] == [("workflow", True), ("workflow", False)]
+
+
+def test_stops_when_tests_keep_failing(start):
+    client = start(*wrote("plan.md"), *wrote("calc.py") * 3, tests=["boom"] * 3)
+    with pytest.raises(StageFailed, match="test: still failing after 3 tries"):
+        client.run()
+
+
+def test_declining_the_test_run_stops(start):
+    client = start(*wrote("plan.md"), *wrote("calc.py"))
+    client.broker.approver = lambda cap, args: cap.id != "tests.run"
+    with pytest.raises(StageFailed, match="you declined to run the tests"):
+        client.run()
 
 
 def test_stops_after_max_tries(start):
@@ -158,6 +208,7 @@ def test_text_from_a_model_is_not_expanded_as_a_placeholder(start):
         (("on_fail: make", "on_fail: check"), "earlier write stage"),
         (("{make}", "{mkae}"), "unknown placeholders"),
         (("min_score:", "minimum_score:"), "stage 2"),
+        (("type: review", "type: guess"), "type must be one of"),
         (("id: check", "id: make"), "unique"),
         (("id: wf", "id: other"), "id must be"),
     ],

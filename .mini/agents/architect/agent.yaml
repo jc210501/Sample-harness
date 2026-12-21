@@ -1,6 +1,6 @@
 id: architect
-provider: groq
-model: qwen/qwen3.8-27b
+provider: openrouter
+model: prime-intellect/intellect-4
 capabilities:
   allow: ["fs.*"]          # list and read run freely; write asks you first
 limits:

@@ -39,6 +39,8 @@ def terminal_approver(workspace: Path) -> Approver:
     def ask(cap: Capability, args: dict) -> bool:
         print(f"\n[approval needed] {cap.id} ({cap.effect})")
         rest = dict(args)
+        if not rest:  # nothing else would say what is about to happen, or where
+            print(f"  {cap.description}\n  folder: {_visible(str(workspace))}")
         if "path" in rest:  # always whole and first; only the other arguments may be shortened
             raw = str(rest.pop("path"))
             try:

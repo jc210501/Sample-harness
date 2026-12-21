@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from . import testing
 from .capabilities import Capability, Registry, ToolContext
 
 MAX_READ_CHARS = 50_000
@@ -75,9 +76,22 @@ def _fs_write(args: dict, ctx: ToolContext) -> str:
     return f"wrote {len(args['content'])} chars to {args['path']}"
 
 
+def _tests_run(args: dict, ctx: ToolContext) -> str:
+    return testing.run_pytest(ctx.root)
+
+
 def register_builtin_tools(registry: Registry) -> None:
     registry.register(Capability("fs.list", "List entries in a workspace directory.", _PATH_SCHEMA, "read", _fs_list))
     registry.register(Capability("fs.read", "Read a UTF-8 text file from the workspace.", _PATH_SCHEMA, "read", _fs_read))
     registry.register(
         Capability("fs.write", "Create or overwrite a UTF-8 text file in the workspace.", _WRITE_SCHEMA, "write", _fs_write)
+    )
+    registry.register(
+        Capability(
+            "tests.run",
+            "Run all tests in the workspace with pytest. This executes the code in the workspace.",
+            {"type": "object", "properties": {}, "additionalProperties": False},
+            "external",  # running code can do anything, so always ask first
+            _tests_run,
+        )
     )

@@ -1,6 +1,6 @@
 id: reader
-provider: groq
-model: qwen/qwen3.8-27b
+provider: openrouter
+model: prime-intellect/intellect-4
 capabilities:
   allow: ["fs.read", "fs.list"]   # read-only: fs.write is never shown to the model
 limits:

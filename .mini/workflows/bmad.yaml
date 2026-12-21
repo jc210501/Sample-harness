@@ -1,7 +1,8 @@
 # A small BMAD-style flow: each role hands a document to the next.
 # Run: python -m harness --workflow bmad
 #
-#   pm (prd) -> architect (architecture) -> pm (stories) -> coder (build) -> reviewer (review)
+#   pm (prd) -> architect (architecture) -> pm (stories) -> coder (build)
+#   -> tests (no agent) -> reviewer (review)
 #
 # Placeholders work as described in build.yaml.
 id: bmad
@@ -59,9 +60,20 @@ stages:
 
       Implement every story, in order, by writing the files with the fs_write tool.
       Follow the architecture exactly. Do not change anything in docs/.
+      Also write pytest tests in tests/, in files named test_*.py. They run from the workspace folder
+      with only pytest and the standard library installed.
+      Cover every acceptance criterion with a test.
+
+      Latest test run (fix every failure in the code; change a test only if the test is wrong):
+      {test}
 
       Latest review of your work (fix every problem listed; read the files first):
       {review}
+
+  - id: test
+    type: test              # gate: pytest really runs, and at least one test passes and none fail
+    on_fail: build          # send the output back to this stage
+    max_tries: 3
 
   - id: review
     type: review
@@ -77,5 +89,6 @@ stages:
       {stories}
 
       Check these files against every acceptance criterion. Read each file before judging it.
+      The tests pass, so check that they test real behaviour and would fail if the code were wrong.
       Report each unmet criterion as a high-severity problem and name its story id:
       {build}
