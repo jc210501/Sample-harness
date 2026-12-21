@@ -1,0 +1,154 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from harness.workflow import StageFailed, WorkflowError, WorkflowRun, load_workflow, review_passes
+from tests.conftest import FakeClient, response, text, tool_use, write
+
+REAL_HOME = Path(__file__).resolve().parent.parent / ".mini"
+
+
+def wrote(path: str, content: str = "x") -> list:
+    return [response("tool_use", tool_use("w", "fs_write", {"path": path, "content": content})), said("done")]
+
+
+def said(words: str):
+    return response("end_turn", text(words))
+
+
+def review(score: int, *severities: str):
+    problems = [{"severity": s, "file": "calc.py", "problem": f"{s} bug"} for s in severities]
+    return said(json.dumps({"score": score, "problems": problems}))
+
+
+@pytest.fixture
+def start(registry, make_broker):
+    """Run the bundled workflow with scripted model replies."""
+
+    def _start(*replies, approve_writes=True, approve_plan=True, goal="a calculator"):
+        client = FakeClient(list(replies))
+        shown = []
+
+        def approve(name, content):
+            shown.append((name, content))
+            return approve_plan
+
+        run = WorkflowRun(
+            load_workflow(REAL_HOME, registry, "build"),
+            make_broker(approve_writes),
+            lambda provider: client,
+            approve,
+            say=lambda line: None,
+        )
+        client.run, client.shown, client.broker = lambda: run.run(goal), shown, run.broker
+        return client
+
+    return _start
+
+
+def prompt(request: dict) -> str:
+    return request["messages"][0]["content"]
+
+
+def test_all_stages_pass(start, workspace):
+    client = start(*wrote("plan.md", "THE PLAN"), *wrote("calc.py"), review(9, "low"))
+    client.run()
+    assert client.shown == [("plan.md", "THE PLAN")]
+    assert (workspace / "calc.py").exists()
+    build, last = prompt(client.requests[2]), prompt(client.requests[4])
+    assert "THE PLAN" in build and "a calculator" in build
+    assert "- calc.py" in last and "plan.md" not in last.split("judging it:")[1]
+    assert [t["name"] for t in client.requests[4]["tools"]] == ["fs_list", "fs_read"]
+
+
+def test_failed_review_sends_problems_back_then_passes(start):
+    client = start(
+        *wrote("plan.md"), *wrote("calc.py"), review(5, "high"), *wrote("util.py"), review(8)
+    )
+    client.run()
+    assert "[high] calc.py: high bug" in prompt(client.requests[5])
+    assert "- calc.py\n- util.py" in prompt(client.requests[7])  # the untouched file is reviewed again too
+
+
+def test_stops_after_max_tries(start):
+    client = start(*wrote("plan.md"), *(wrote("calc.py") + [review(3)]) * 3)
+    with pytest.raises(StageFailed, match="after 3 tries"):
+        client.run()
+
+
+def test_gate_rule():
+    assert review_passes({"score": 8, "problems": []}, 8)
+    assert not review_passes({"score": 7, "problems": []}, 8)
+    assert not review_passes({"score": 10, "problems": [{"severity": "high"}]}, 8)
+
+
+def test_claiming_to_write_is_not_enough(start, workspace):
+    write(workspace / "plan.md", "left over from an earlier run")
+    with pytest.raises(StageFailed, match="no file was written"):
+        start(said("I wrote plan.md!")).run()
+
+
+def test_plan_must_be_the_right_file_and_not_empty(start):
+    with pytest.raises(StageFailed, match="plan.md was not written"):
+        start(*wrote("notes.md")).run()
+    with pytest.raises(StageFailed, match="empty"):
+        start(*wrote("plan.md", " \n")).run()
+
+
+def test_rejecting_the_plan_stops_before_build(start):
+    client = start(*wrote("plan.md"), approve_plan=False)
+    with pytest.raises(StageFailed, match="did not approve"):
+        client.run()
+    assert len(client.requests) == 2
+
+
+def test_declining_a_write_stops_even_if_an_earlier_write_worked(start, workspace):
+    client = start(
+        *wrote("plan.md"),
+        response("tool_use", tool_use("a", "fs_write", {"path": "a.py", "content": "x"})),
+        response("tool_use", tool_use("b", "fs_write", {"path": "b.py", "content": "x"})),
+    )
+    answers = iter([True, True, False])
+    client.broker.approver = lambda cap, args: next(answers)
+    with pytest.raises(StageFailed, match="you declined"):
+        client.run()
+
+
+def test_invalid_review_is_retried_then_gives_up(start):
+    before = [*wrote("plan.md"), *wrote("calc.py")]
+    start(*before, said("Looks great!"), said('{"score": 99, "problems": []}'), review(9)).run()
+    with pytest.raises(StageFailed, match="valid review"):
+        start(*before, *[said("Looks great!")] * 3).run()
+
+
+def test_text_from_a_model_is_not_expanded_as_a_placeholder(start):
+    client = start(*wrote("plan.md", "use {goal} and {x}"), *wrote("calc.py"), review(9))
+    client.run()
+    assert "use {goal} and {x}" in prompt(client.requests[2])
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (("agent: reader", "agent: coder"), "must be read-only"),
+        (("on_fail: make", "on_fail: check"), "earlier write stage"),
+        (("{make}", "{mkae}"), "unknown placeholders"),
+        (("min_score:", "minimum_score:"), "stage 2"),
+        (("id: check", "id: make"), "unique"),
+        (("id: wf", "id: other"), "id must be"),
+    ],
+)
+def test_bad_workflow_files_are_rejected_before_running(home, registry, change, message):
+    good = (
+        "id: wf\nstages:\n"
+        "  - {id: make, type: write, agent: coder, prompt: 'do {goal}'}\n"
+        "  - {id: check, type: review, agent: reader, prompt: 'see {make}', min_score: 8, on_fail: make, max_tries: 2}\n"
+    )
+    write(home / "workflows/wf.yaml", good)
+    load_workflow(home, registry, "wf")
+    write(home / "workflows/wf.yaml", good.replace(*change))
+    with pytest.raises(WorkflowError, match=message):
+        load_workflow(home, registry, "wf")

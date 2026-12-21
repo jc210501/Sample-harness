@@ -1,6 +1,6 @@
 id: coder
 provider: groq
-model: openai/gpt-oss-120b
+model: qwen/qwen3.8-27b
 capabilities:
   allow: ["fs.*"]          # list and read run freely; write asks you first
 skills: [python-style]

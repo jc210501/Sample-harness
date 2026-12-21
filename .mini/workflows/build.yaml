@@ -1,0 +1,46 @@
+# Plan -> Build -> Review. Run: python -m harness --workflow build
+#
+# In a prompt, {goal} is what the user asked for, and {<stage id>} is that stage's latest output:
+#   write stage with must_write -> that file's text;  other write stage -> the list of files it wrote
+#   review stage                -> the score and problems it reported
+id: build
+stages:
+  - id: plan
+    type: write
+    agent: coder
+    must_write: plan.md     # gate: this file must be written in this stage
+    approval: true          # gate: you must approve it
+    prompt: |
+      Goal: {goal}
+
+      Write a short plan to plan.md using the fs_write tool. List the files to create,
+      what each function does, and how errors are handled. Do not write any code yet.
+
+  - id: build
+    type: write             # gate: at least one file must be written
+    agent: coder
+    prompt: |
+      Goal: {goal}
+
+      Approved plan:
+      {plan}
+
+      Carry out the plan by writing the files with the fs_write tool. Do not change plan.md.
+
+      Latest review of your work (fix every problem listed; read the files first):
+      {review}
+
+  - id: review
+    type: review
+    agent: reviewer
+    min_score: 8            # gate: score of 8 or more AND no high-severity problem
+    on_fail: build          # send the problems back to this stage
+    max_tries: 3            # stop after this many failed reviews
+    prompt: |
+      Goal: {goal}
+
+      Approved plan:
+      {plan}
+
+      Review these files against the plan. Read each one before judging it:
+      {build}

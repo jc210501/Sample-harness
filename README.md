@@ -12,7 +12,7 @@ python -m venv .venv
 .\.venv\Scripts\python -m pip install -r requirements-dev.txt
 ```
 
-Credentials: the bundled agents run `openai/gpt-oss-120b` on Groq. Put your key in
+Credentials: the bundled agents run `qwen/qwen3.8-27b` on Groq. Put your key in
 a `.env` file in the project root (gitignored), or set it in your shell:
 
 ```
@@ -34,6 +34,13 @@ To run an agent on Claude instead, set `provider: anthropic` and
 .\.venv\Scripts\python -m harness coder                 # can read, list and write (write asks first)
 .\.venv\Scripts\python -m harness reader                # read-only
 .\.venv\Scripts\python -m harness coder --workspace ..\some-project
+```
+
+Run the Plan -> Build -> Review workflow:
+
+```powershell
+mkdir ..\calc-demo
+.\.venv\Scripts\python -m harness --workflow build --workspace ..\calc-demo --goal "a calculator with add and divide"
 ```
 
 Options: `--workspace PATH` sets the only folder the agent may touch (default:
@@ -76,6 +83,7 @@ you ──► agent loop (harness/loop.py)
 | `harness/broker.py` | Policy, approval, audit, redaction - the single checkpoint |
 | `harness/loop.py` | The agent loop (model -> tools -> model) with a turn limit |
 | `harness/providers.py` | Picks the model provider; translates the loop's messages to and from Groq |
+| `harness/workflow.py` | Runs agents stage by stage and decides whether each stage passed |
 | `harness/__main__.py` | The CLI |
 
 ### Effect classes
@@ -104,7 +112,7 @@ An agent lives in `.mini/agents/<id>/`:
 # agent.yaml
 id: coder
 provider: groq        # or anthropic
-model: openai/gpt-oss-120b
+model: qwen/qwen3.8-27b
 capabilities:
   allow: ["fs.*"]     # wildcards allowed; exact names must exist
   deny: []
@@ -118,6 +126,30 @@ plus `system.md` with its role prompt.
 A skill lives in `.mini/skills/<id>/SKILL.md`. Its instructions are appended
 to the agent's prompt. Its `requires:` list must be a subset of the agent's
 grants, or the agent refuses to start: **a skill can never add power.**
+
+### Workflows
+
+A workflow is a fixed list of stages in `.mini/workflows/<id>.yaml`. An agent does the
+work in each stage; code checks a gate before the next one starts.
+
+```
+plan --gate--> build --gate--> review --gate--> done
+                 ^               |
+                 +-- problems ---+   (stops after 3 failed reviews)
+```
+
+| Stage | Agent | Gate |
+|---|---|---|
+| plan | `coder` | `plan.md` was written in this stage, is not empty, and you approve it |
+| build | `coder` | at least one file was written |
+| review | `reviewer` (read-only) | score is 8 or more and no high-severity problem |
+
+- Gates use tool results, not the model's claims about what it did.
+- Each stage starts a fresh conversation. It sees only what its prompt names, such as `{plan}`.
+- A review stage refuses to load if its agent has any tool that can change things.
+- File writes still ask you first. Declining one stops the workflow.
+- The build gate does not run the code, and the score is the reviewer model's opinion.
+- A run is not saved: if it stops, it starts again from the plan. Files already written stay.
 
 ### Add a tool
 
@@ -137,5 +169,4 @@ broker asks you before every call.
 2. A policy rules file with per-agent allow/deny rules (deny wins)
 3. A `run_tests` tool limited to an allowlist of commands
 4. MCP servers wrapped as `mcp://<server>/tools/<name>` capabilities
-5. Workflows: stages, a writer and a reviewer, gates evaluated by code, human approval
-6. An append-only event log for crash-safe workflow runs
+5. An append-only event log for crash-safe workflow runs

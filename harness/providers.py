@@ -10,7 +10,7 @@ import groq
 
 DEFAULT_PROVIDER = "groq"
 DEFAULT_MODELS = {
-    "groq": "openai/gpt-oss-120b",
+    "groq": "qwen/qwen3.8-27b",
     "anthropic": "claude-opus-5-5",
 }
 

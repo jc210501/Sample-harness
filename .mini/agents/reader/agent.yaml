@@ -1,6 +1,6 @@
 id: reader
 provider: groq
-model: openai/gpt-oss-120b
+model: qwen/qwen3.8-27b
 capabilities:
   allow: ["fs.read", "fs.list"]   # read-only: fs.write is never shown to the model
 limits:

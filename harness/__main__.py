@@ -1,4 +1,4 @@
-"""CLI: python -m harness [agent-id] [--workspace PATH]"""
+"""CLI: python -m harness [agent-id | --workflow ID] [--workspace PATH]"""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from .capabilities import Capability, Registry
 from .loop import run_turn
 from .providers import make_client
 from .tools import register_builtin_tools
+from .workflow import StageFailed, WorkflowError, WorkflowRun, load_workflow
 
 CONFIG_HOME = Path(__file__).resolve().parent.parent / ".mini"  # agents/ and skills/ live here
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -56,12 +57,59 @@ def terminal_approver(workspace: Path) -> Approver:
     return ask
 
 
+def approve_output(name: str, content: str) -> bool:
+    print(f"\n[approval needed] {_visible(name)}\n---")
+    print("\n".join(_visible(line) for line in content.splitlines()))
+    return input("---\nApprove and continue? [y/N] ").strip().lower() == "y"
+
+
+def _api_failure(exc: Exception) -> tuple[str, bool]:
+    """(message, are credentials the problem?) for a failed API call. Anything else is re-raised."""
+    provider = "groq" if isinstance(exc, groq.GroqError) else "anthropic"
+    if isinstance(exc, (anthropic.AuthenticationError, groq.AuthenticationError)):
+        return NO_CREDENTIALS[provider], True
+    if isinstance(exc, TypeError) and "Could not resolve authentication method" in str(exc):
+        return NO_CREDENTIALS[provider], True  # the Anthropic SDK's no-credentials error
+    if isinstance(exc, (anthropic.APIConnectionError, groq.APIConnectionError)):
+        return "error: could not reach the API - check your network", False
+    if isinstance(exc, (anthropic.APIStatusError, groq.APIStatusError)):
+        return f"error: API returned {exc.status_code}: {exc.message}", False
+    raise exc
+
+
+def run_workflow(run: WorkflowRun, goal: str | None) -> int:
+    """Exit code 0 only if every stage passed its gate."""
+    try:
+        goal = (goal or input("\ngoal> ")).strip()
+        if not goal:
+            print("error: a workflow needs a goal", file=sys.stderr)
+            return 2
+        run.run(goal)
+    except StageFailed as exc:
+        print(f"\nworkflow stopped - {exc}")
+        return 1
+    except (EOFError, KeyboardInterrupt):
+        print("\nworkflow stopped - interrupted")
+        return 1
+    except Exception as exc:  # noqa: BLE001 - _api_failure re-raises what it does not recognise
+        print(_api_failure(exc)[0], file=sys.stderr)
+        return 1
+    print("\nworkflow finished - every gate passed")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="harness", description="A small governed agent harness.")
-    parser.add_argument("agent", nargs="?", default="coder", help="agent id under .mini/agents/")
+    parser.add_argument("agent", nargs="?", help="agent id under .mini/agents/ (default: coder)")
+    parser.add_argument("--workflow", metavar="ID", help="run .mini/workflows/<ID>.yaml instead of chatting with one agent")
+    parser.add_argument("--goal", help="what the workflow should achieve (asked for if left out)")
     parser.add_argument("--workspace", default=".", help="folder the agent may work in (default: current folder)")
     parser.add_argument("--no-fallbacks", action="store_true", help="disable server-side refusal fallbacks (Anthropic only)")
     opts = parser.parse_args()
+    if opts.workflow and opts.agent:
+        parser.error("give an agent or --workflow, not both")
+    if opts.goal and not opts.workflow:
+        parser.error("--goal needs --workflow")
 
     for stream in (sys.stdout, sys.stderr):  # piped output on Windows is cp1252; don't crash on other characters
         stream.reconfigure(errors="replace")
@@ -71,8 +119,13 @@ def main() -> int:
     registry.freeze()
 
     try:
-        profile = resolve_agent(CONFIG_HOME, registry, opts.agent)
-    except AgentError as exc:
+        if opts.workflow:
+            workflow = load_workflow(CONFIG_HOME, registry, opts.workflow)
+            providers = {p.provider for p in workflow.profiles.values()}
+        else:
+            profile = resolve_agent(CONFIG_HOME, registry, opts.agent or "coder")
+            providers = {profile.provider}
+    except (AgentError, WorkflowError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
@@ -86,10 +139,16 @@ def main() -> int:
     )
     load_dotenv(ENV_FILE)  # variables already set in the shell win
     try:
-        client = make_client(profile.provider)
+        clients = {provider: make_client(provider) for provider in providers}
     except groq.GroqError:  # raised when GROQ_API_KEY is missing
-        print(NO_CREDENTIALS[profile.provider], file=sys.stderr)
+        print(NO_CREDENTIALS["groq"], file=sys.stderr)
         return 1
+
+    if opts.workflow:
+        print(f"workflow={workflow.id}  stages={' -> '.join(s['id'] for s in workflow.stages)}")
+        print(f"workspace={workspace}")
+        run = WorkflowRun(workflow, broker, clients.__getitem__, approve_output, use_fallbacks=not opts.no_fallbacks)
+        return run_workflow(run, opts.goal)
 
     print(f"agent={profile.id}  provider={profile.provider}  model={profile.model}  tools={sorted(profile.capabilities)}")
     print(f"workspace={workspace}  (type 'exit' to quit)")
@@ -107,21 +166,13 @@ def main() -> int:
         turn_start = len(history)
         history.append({"role": "user", "content": line})
         try:
-            print("\nagent>", run_turn(client, broker, profile, history, use_fallbacks=not opts.no_fallbacks))
-        except (anthropic.AuthenticationError, groq.AuthenticationError):
-            print(NO_CREDENTIALS[profile.provider], file=sys.stderr)
-            return 1
-        except TypeError as exc:
-            if "Could not resolve authentication method" not in str(exc):  # SDK's no-credentials error
-                raise
-            print(NO_CREDENTIALS[profile.provider], file=sys.stderr)
-            return 1
-        except (anthropic.APIConnectionError, groq.APIConnectionError):
-            print("error: could not reach the API - check your network", file=sys.stderr)
+            print("\nagent>", run_turn(clients[profile.provider], broker, profile, history, use_fallbacks=not opts.no_fallbacks))
+        except Exception as exc:  # noqa: BLE001 - _api_failure re-raises what it does not recognise
+            message, bad_credentials = _api_failure(exc)
+            print(message, file=sys.stderr)
+            if bad_credentials:
+                return 1
             del history[turn_start:]  # drop the failed turn so history stays valid
-        except (anthropic.APIStatusError, groq.APIStatusError) as exc:
-            print(f"error: API returned {exc.status_code}: {exc.message}", file=sys.stderr)
-            del history[turn_start:]
 
 
 if __name__ == "__main__":

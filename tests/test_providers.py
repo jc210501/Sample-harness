@@ -51,7 +51,7 @@ def test_tool_round_trip_uses_groq_format(run):
     )
     assert run(fake) == "done"
     first, second = fake.requests
-    assert first["model"] == "openai/gpt-oss-120b"
+    assert first["model"] == "qwen/qwen3.8-27b"
     assert "betas" not in first and "fallbacks" not in first
     assert [t["function"]["name"] for t in first["tools"]] == ["fs_list", "fs_read"]
     system, user, assistant, ok, failed = second["messages"]
@@ -101,7 +101,7 @@ def test_other_bad_requests_are_not_retried(run):
 
 def test_provider_selection(home, registry):
     default = resolve_agent(home, registry, "reader")
-    assert (default.provider, default.model) == ("groq", "openai/gpt-oss-120b")
+    assert (default.provider, default.model) == ("groq", "qwen/qwen3.8-27b")
     write(home / "agents/reader/agent.yaml", "id: reader\nprovider: anthropic\n")
     claude = resolve_agent(home, registry, "reader")
     assert (claude.provider, claude.model) == ("anthropic", "claude-opus-5-5")
